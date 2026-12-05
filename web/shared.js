@@ -9,10 +9,10 @@ export function isModelId(value) {
 /** @param {string} id @param {string} [label] */
 export function modelPrice(id, label = '') {
   const name = (id + ' ' + label).toLowerCase().replace(/[^a-z0-9]+/g, ' ');
-  const baseTier = /\b(?:astra|fable|opus)\b/.test(name) ? 4
+  const baseTier = /\b(?:astra|fable)\b/.test(name) ? 4
     : /\b(?:luna|hydrogen|haiku|nano|lite)\b/.test(name) ? 1
-    : /\b(?:terra|carbon|flash|mini|fast|neon low)\b/.test(name) ? 2
-    : /\b(?:sol|sonnet|neon|orchestrator|grok 4)\b/.test(name) ? 3
+    : /\b(?:terra|carbon|sonnet|flash|mini|fast|neon low)\b/.test(name) ? 2
+    : /\b(?:sol|opus|neon|orchestrator|grok 4)\b/.test(name) ? 3
     : /\b(?:gpt|gemini|claude|grok|frontier|pro)\b/.test(name) ? 3 : 2;
   const priceTier = Math.min(4, baseTier + Number(/\b(?:xhigh|max|ultra)\b/.test(name)));
   const priceLabel = /** @type {import('../src/types.ts').Model['priceLabel']} */ ('$'.repeat(priceTier));

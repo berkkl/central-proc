@@ -396,6 +396,7 @@ test('model catalogs parse visible entries, aliases, and tier precedence', () =>
   const tiers = ['Astra', 'Sol', 'Terra', 'Luna'].map(id => modelPrice(id));
   assert.deepEqual(tiers, [{ priceTier: 4, priceLabel: '$$$$' }, { priceTier: 3, priceLabel: '$$$' },
     { priceTier: 2, priceLabel: '$$' }, { priceTier: 1, priceLabel: '$' }]);
+  assert.deepEqual(['Fable', 'Opus', 'Sonnet', 'Haiku'].map(id => modelPrice(id).priceLabel), ['$$$$', '$$$', '$$', '$']);
   assert.equal(modelPrice('gpt-frontier').priceTier, 3);
   assert.equal(modelPrice('fixture').priceTier, 2);
   assert.equal(modelPrice('sol-max').priceTier, 4);
