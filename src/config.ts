@@ -1,10 +1,10 @@
 import { accessSync, constants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
-import type { Agent } from './types.ts';
+import type { BuiltinAgent } from './types.ts';
 
-export type Roots = Record<Agent | 'central', string>;
-export const commands: Record<Agent, string> = { antigravity: 'agy', codex: 'codex', claude: 'claude', grok: 'grok' };
+export type Roots = Record<BuiltinAgent | 'central', string>;
+export const commands: Record<BuiltinAgent, string> = { antigravity: 'agy', codex: 'codex', claude: 'claude', grok: 'grok' };
 
 export function roots(home = homedir(), env = process.env): Roots {
   return {
@@ -29,7 +29,8 @@ export function findBinary(command: string, env = process.env, home = homedir())
   ].map(dir => join(dir, command));
   if (windows && /^agy(?:\.exe)?$/i.test(command)) paths.push(join(localAppData, 'agy', 'bin', 'agy.exe'));
   for (const base of paths) {
-    const candidates = !windows ? [base] : /\.(exe|cmd)$/i.test(base) ? [base] : [base + '.exe', base + '.cmd'];
+    const candidates = !windows || /\.(exe|com|cmd|bat)$/i.test(base)
+      ? [base] : ['.exe', '.cmd', '.com', '.bat'].map(ext => base + ext);
     for (const file of candidates) {
       try {
         if (!statSync(file).isFile()) continue;

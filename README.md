@@ -1,15 +1,23 @@
 # Central Proc
 
-**The one where your AI agents hang out.** Central Proc is a local coffeehouse dashboard and command-line runner for Antigravity, Codex, Claude Code, and Grok. The Orange Couch shows who’s busy and which plans have room. The Chalkboard and Table connect a prompt to the workers it reached. Order Up starts or resumes work from one place.
+**The one where your AI agents hang out.** Central Proc is a local coffeehouse dashboard and command-line runner with native adapters for Antigravity, Codex, Claude Code, and Grok and support for custom CLIs. The Orange Couch shows who’s busy and which plans have room. The Chalkboard and Table connect a prompt to the workers it reached. Order Up starts or resumes work from one place.
+
+![Central Proc coffeehouse lounge with live AI agents working and delegating](assets/demo.gif)
 
 Central Proc uses the CLIs and subscriptions you already have. It runs in your browser with zero runtime npm dependencies, no build step, and no database service.
 
 ## Dashboard
 
 - **Coffeehouse floor.** The original pixel-art lounge shows friends at work or on a coffee break. Hover for the current model and quota. Click a character or their roster entry to focus their sessions. The lounge collapses from its header.
-- **Session Story Map.** Orchestrated sessions open in Graph view with grouped worker branches and a summary of the session. Switch to Timeline any time. Select a node to open its prompt, response, tools, and token usage in the inspector.
+- **Chalkboard.** Expand a parent session’s worker group to see indented Coder, QA, and Scout rows. Use **Child of** in the Chalkboard, Story Map header, or Inspector to jump to the parent. Context continuations appear as separate sessions with a **Continued from** link.
+- **Session Story Map.** Graph and Timeline group parallel workers, including live and cross-workspace delegations. Select a node to inspect its prompt, answer, tools, and usage. Graph turns show fresh tokens and estimated cost.
+- **Cost breakdown.** Chalkboard and Story Map cards show estimated API-equivalent value. **Deep Inspector → Tokens & Efficiency** lists input, cache reads, cache writes, output, and savings from cache reads. Estimates use observed token records and model-family rates.
+- **Session titles.** Central Proc derives a local title from the opening prompt. Use **Rename** to save your own title. Pick a `$` utility model in **Friends & Setup** to enable **Auto-title** and **Title recent**. Models run only when requested. Saved titles persist in `~/.central-proc/titles.json`.
+- **Project handoffs.** Open **Handoff** next to Graph and Timeline to write, import, or generate a project handoff. Generation sends a compact session digest and an excerpt of the previous handoff to your utility model or project orchestrator in Safe mode. A new order selects **Attach Handoff** automatically when `<workspace>/.central-proc/handoff.md` exists.
 - **Model pools.** Model menus use the installed CLI catalogs and observed session models. Tags from `$` to `$$$$` are relative tiers inferred from model names. Available plans and quota readings appear separately. Antigravity refreshes its catalog in the background and uses observed models while discovery is unavailable.
-- **Order Up.** Choose an orchestrator, coder, QA reviewer, and optional scout. Your browser remembers the lineup. Orchestrate Team prepends the previewed `cproc run` contract. Use a Direct target to send work to a single slot. QA audits use the read-only preset.
+- **Order Up.** Choose an orchestrator, coder, QA reviewer, and optional scout. Lineup changes are remembered in your browser for each workspace. Use **Save lineup to project** to write `.central-proc/project.json`. Orchestrate Team prepends the previewed `cproc run` contract. Use a Direct target to send work to a single slot. QA audits use the read-only preset.
+- **Continue a session.** Use the action beside Graph and Timeline or at the bottom of the Table. Order Up selects the session’s friend and workspace. Continue with Context starts a linked fresh session with an excerpt of the opening goal and latest response.
+- **Friends & Setup.** Check which CLIs Central Proc can find, edit global friend settings, or add a custom CLI from an editable starter preset.
 
 ## Quickstart
 
@@ -26,7 +34,7 @@ Central Proc observes and runs the terminal coding CLIs you already subscribe to
 Verify what Central Proc detects on your machine:
 
 ```sh
-node bin/central-proc.mjs status
+node bin/central-proc.mjs doctor
 ```
 
 ### 2. Launch the dashboard
@@ -53,6 +61,7 @@ The dashboard opens at `http://127.0.0.1:4310`. Use `--no-open` to keep it in th
 ```sh
 cproc status
 cproc status --json
+cproc doctor
 cproc run codex --cwd . --prompt "Outline a test plan for this project" --out plan.md
 cproc run claude --cwd . --brief review.md --parent SESSION_ID --role reviewer
 cproc run grok --cwd . --resume SESSION_ID --prompt "Summarize the remaining questions"
@@ -60,7 +69,7 @@ cproc run grok --cwd . --resume SESSION_ID --prompt "Summarize the remaining que
 
 `run` streams native output to the terminal and dashboard. `--out` writes the final response when the CLI emits one, with captured stdout as a fallback. Safe mode is the default and selects the agent’s read-only or planning preset. Auto uses the agent’s automation preset. `--permission yolo` is available through the CLI and enables the selected agent’s bypass mode. Agents interpret their own permission settings.
 
-`status --json` includes rolling 5h, 24h, and 7d token totals, cache hit ratios, known plan windows and reset times, active orders, and `recommendedNext`. The ranking favors idle agents, then compares each agent’s tightest current quota. Antigravity reads `agy usage` and ranks using the current model’s quota family. Codex quotas come from its latest recorded rate limits. Claude and Grok show available local token records and can use a configured quota hook.
+`status` shows 5h and 7d estimated costs. `status --json` adds exact estimates, cache savings, and fresh token counts to each 5h, 24h, and 7d window. It also includes cache hit ratios, known plan windows and reset times, active orders, and `recommendedNext`. The ranking favors idle agents, then compares each agent’s tightest current quota. Antigravity ranks using the current model’s quota family. Codex quotas come from its latest recorded rate limits.
 
 ## Configuration
 
@@ -75,7 +84,9 @@ The first launch creates `~/.central-proc/friends.json`. A project can override 
 }
 ```
 
-Projects can set `displayName`, `color`, `role`, `defaultModel`, `enabled`, and `isOrchestrator`. Configure `extraArgs` and `quotaCommand` in the global `~/.central-proc/friends.json`. A `quotaCommand` array can supply an executable and arguments for Antigravity, Claude, or Grok. Its stdout should use one tab-separated row per window with category, label, percentage, and ISO reset time. Use a label such as `5h Remaining` for remaining quota or `5h Used` for consumed quota. The dashboard refreshes quota commands at most once a minute.
+Projects can set `displayName`, `color`, `role`, `defaultModel`, and `isOrchestrator` for globally configured friends, and can disable them with `enabled: false`. Global `~/.central-proc/friends.json` also accepts `cli`, `extraArgs`, `quotaCommand`, and per-model `pricing`. For pricing, map each model ID to USD-per-million values for `inputPerM`, `cacheReadPerM`, `cacheWritePerM`, and `outputPerM`. A `quotaCommand` array can supply an executable and arguments for Antigravity, Claude, Grok, or a custom friend. Its stdout should use one tab-separated row per window with category, label, percentage, and ISO reset time.
+
+Open **Friends & Setup → + Add Friend** to add a preset for OMP, Pi, Junie, OpenCode, Gemini CLI, or Aider, or configure any custom CLI. Use an executable name on PATH or an absolute executable path. Set `promptMode` to `stdin`, `arg` for a positional prompt, or `flag` with `promptFlag` for a named prompt. Safe and Direct QA orders require custom `safeArgs` that select a read-only mode. An absolute `sessionsDir` enables passive discovery of JSONL logs. Native continuation requires both `resumeFlag` and a captured CLI session ID. Use stdin or a native executable for Windows prompts containing line breaks or shell metacharacters.
 
 | Environment override | Default location |
 | --- | --- |
@@ -90,7 +101,7 @@ Agent directory overrides select where Central Proc reads transcripts. Configure
 ## How it works
 
 - **Adapters** read each CLI’s local session format and cache parsed results by file modification time and size. Grok also supplies per-turn metrics through its optional `usage.json`. Readers tolerate unfinished JSONL records. Large logs retain a bounded header and recent tail, so older history and burn totals can be incomplete.
-- **Correlator** links recorded dispatches first, then explicit session IDs in tool output or task logs, then normalized prompt fingerprints within the same workspace and time window. Ambiguous fingerprints are skipped. Workers whose runs overlap are grouped together.
+- **Correlator** links recorded dispatches first, then explicit session IDs in tool output or task logs, then prompt fingerprints within the target workspace and time window. It reads task logs while workers run and recognizes workspace changes in shell calls.
 - **Usage and dispatch** compute cache, burn, and quota metrics, and launch the native CLIs with structured output. Runs are recorded in `runs.jsonl` and `run-logs/` in the Central Proc directory.
 - **HTTP and dashboard** use a loopback API, event-stream updates, and vanilla JavaScript. The main API surfaces are `/api/status`, `/api/snapshot`, `/api/models`, `/api/sessions/:agent/:id`, and `/api/events`. The models endpoint returns pools keyed by agent, and status and snapshot include the pool on each friend.
 
@@ -98,7 +109,7 @@ Agent directory overrides select where Central Proc reads transcripts. Configure
 
 Central Proc reads supported transcript and task formats from disk. It skips credential files and secret directories and has no telemetry. Existing prompts, tool output, paths, and local run logs can contain sensitive information. Anyone with dashboard API access can view that data and dispatch work in listed workspaces.
 
-The server binds to loopback by default and requires a Bearer token for every API route when a token is configured. The dashboard asks for the token and keeps it in memory. Task-log reads are confined to recognized Antigravity task locations, with traversal, redirected paths, and hard links rejected.
+The server binds to loopback by default and requires a Bearer token for every API route when a token is configured. The dashboard asks for the token and keeps it in memory. Task logs and project handoffs are confined to known locations. Handoff writes reject traversal, symlinks, junctions, and hard links. Existing `HANDOFF.md` and `docs/HANDOFF.md` files are read-only import sources.
 
 For remote viewing, set `CPROC_TOKEN` in the server’s environment and use a trusted encrypted network or an HTTPS reverse proxy. The built-in server speaks HTTP. The environment variable takes precedence over `--token` and keeps the token out of command-line process listings.
 
@@ -116,7 +127,6 @@ The tests use synthetic local fixtures and mock CLI processes.
 
 ## Roadmap
 
-- **Custom & Community Agents:** Zero-code custom agent entries in `~/.central-proc/friends.json` + one-file adapter registry for CLIs like Pi / OMP, JetBrains Junie, OpenCode, Gemini CLI, and Aider.
 - **Decision Model Gates:** Optional fast, low-cost routing and review-tier judgment gates for cross-plan token optimization.
 
 ## License & Trademarks

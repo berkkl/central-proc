@@ -17,7 +17,10 @@
       </svg>
       <span>Central <em>Proc</em></span>
     </a>
-    <span class="connection" id="connection" role="status"><i></i> Connecting</span>
+    <div class="masthead-actions">
+      <span class="connection" id="connection" role="status"><i></i> Connecting</span>
+      <button type="button" id="setup-open" class="secondary">Friends &amp; Setup</button>
+    </div>
   </header>
 
   <main>
@@ -37,7 +40,11 @@
 
     <div class="layout">
       <aside class="panel chalkboard" aria-labelledby="chalkboard-title">
-        <div class="panel-heading"><h2 id="chalkboard-title">The Chalkboard</h2><span id="session-count"></span></div>
+        <div class="panel-heading">
+          <h2 id="chalkboard-title">The Chalkboard</h2>
+          <button type="button" id="title-recent" class="secondary">✨ Title recent</button><span id="session-count"></span>
+        </div>
+        <p id="title-progress" class="subtle title-progress" role="status" hidden></p>
         <div class="filters">
           <label class="search"><span class="sr-only">Search sessions</span><input id="search" type="search" placeholder="Search sessions"></label>
           <label><span>Workspace</span><select id="project-filter"><option value="">All workspaces</option></select></label>
@@ -50,10 +57,27 @@
       <section class="panel table" aria-labelledby="table-title">
         <div class="panel-heading">
           <h2 id="table-title">The Table</h2>
-          <div class="view-toggle" role="group" aria-label="Session view">
-            <button type="button" id="view-graph" aria-pressed="false">Graph</button>
-            <button type="button" id="view-timeline" aria-pressed="true">Timeline</button>
+          <div class="table-actions">
+            <div class="view-toggle" role="group" aria-label="Session view">
+              <button type="button" id="view-graph" aria-pressed="false">Graph</button>
+              <button type="button" id="view-timeline" aria-pressed="true">Timeline</button>
+              <button type="button" id="view-handoff" aria-pressed="false">Handoff</button>
+            </div>
+            <button type="button" id="continue-header" class="continue-action" hidden>Continue this session →</button>
           </div>
+        </div>
+        <div id="session-heading" class="session-heading" hidden>
+          <h3 id="selected-title"></h3>
+          <div id="selected-parent"></div>
+          <div class="session-title-actions">
+            <button type="button" id="title-rename" class="secondary">✎ Rename</button>
+            <button type="button" id="title-auto" class="secondary">✨ Auto-title</button>
+          </div>
+          <form id="rename-form" hidden>
+            <input id="rename-value" aria-label="Session title" maxlength="120" required>
+            <button type="submit" class="secondary">Save title</button>
+            <button type="button" id="rename-cancel">Cancel</button>
+          </form>
         </div>
         <div class="story" id="story" hidden>
           <p id="story-line"></p>
@@ -71,10 +95,26 @@
           </div>
         </div>
         <div id="flow" class="flow"><p class="empty">Waiting for session history…</p></div>
+        <section id="project-handoff" class="flow project-handoff" aria-label="Project handoff" hidden>
+          <label>Workspace <select id="handoff-workspace"></select></label>
+          <p id="handoff-status" class="subtle" role="status"></p>
+          <label for="handoff-content">Handoff Markdown</label>
+          <textarea id="handoff-content" rows="14" spellcheck="false"></textarea>
+          <div class="session-title-actions">
+            <button type="button" id="handoff-save" class="primary">Save handoff</button>
+            <button type="button" id="handoff-generate" class="secondary" aria-describedby="handoff-model">Generate handoff</button>
+            <button type="button" id="handoff-import" class="secondary" hidden>Import existing handoff</button>
+          </div>
+          <p id="handoff-model" class="subtle" hidden></p>
+        </section>
+        <div id="continue-footer" class="session-footer" hidden>
+          <span id="continue-footer-note" class="subtle"></span>
+          <button type="button" id="continue-bottom" class="continue-action">Continue this session →</button>
+        </div>
       </section>
 
       <aside class="panel inspector" aria-labelledby="inspector-title">
-        <div class="panel-heading"><h2 id="inspector-title">Deep Inspector</h2></div>
+        <div class="panel-heading"><h2 id="inspector-title">Deep Inspector</h2><div id="inspector-parent"></div></div>
         <div class="tabs" role="tablist" aria-label="Inspect">
           <button id="tab-prompt" role="tab" aria-controls="inspect" aria-selected="true" data-tab="prompt">Prompt</button>
           <button id="tab-response" role="tab" aria-controls="inspect" aria-selected="false" data-tab="response">Response</button>
@@ -94,6 +134,7 @@
         <fieldset class="team-lineup">
           <legend>Team lineup</legend>
           <div id="team-slots" class="team-slots"></div>
+          <button type="button" id="save-lineup" class="secondary" disabled>Save lineup to project</button>
         </fieldset>
         <div class="order-fields">
           <label>Dispatch target<select id="target">
@@ -101,9 +142,9 @@
             <option value="coder">Direct · Coder</option>
             <option value="reviewer">Direct · QA Audit</option>
             <option value="scout">Direct · Scout</option>
+            <option value="session" id="session-target" hidden>Direct · Session friend</option>
           </select></label>
           <label>Workspace<select id="workspace" required></select></label>
-          <label>Session<select id="mode"><option value="new">New</option><option value="continue">Continue</option></select></label>
           <label>Permission<select id="permission" aria-describedby="order-note"><option value="safe">Safe</option><option value="auto" selected>Auto</option></select></label>
         </div>
         <p id="order-note" class="order-note" role="status" hidden></p>
@@ -112,15 +153,83 @@
           <pre id="contract"></pre>
         </details>
         <div id="headroom" class="headroom">Waiting for agent availability…</div>
+        <div class="order-mode" role="group" aria-label="Session mode">
+          <button type="button" id="mode-new" aria-pressed="true">+ New Session</button>
+          <div class="continue-pill">
+            <button type="button" id="mode-continue" aria-pressed="false" disabled>↩ Continue a session</button>
+            <button type="button" id="mode-clear" aria-label="Switch back to New Session" hidden>×</button>
+          </div>
+          <span class="context-note" id="context-note" hidden>Fresh turn with session context</span>
+          <label id="attach-label" class="checkbox"><input type="checkbox" id="attach-handoff" disabled> Attach Handoff</label>
+        </div>
         <div class="order-input">
           <label class="sr-only" for="prompt">Order prompt</label>
           <textarea id="prompt" placeholder="What should the team work on?" required rows="2"></textarea>
           <button type="button" id="stop" class="secondary" disabled>Stop</button>
-          <button type="submit" class="primary" id="send" disabled>Send <kbd id="send-shortcut">Ctrl↵</kbd></button>
+          <button type="submit" class="primary" id="send" disabled><span id="send-label">Send</span> <kbd id="send-shortcut">Ctrl↵</kbd></button>
         </div>
       </form>
     </section>
   </main>
+
+  <dialog id="setup" aria-labelledby="setup-title">
+    <div class="setup-top">
+      <h2 id="setup-title">Friends &amp; Setup</h2>
+      <form method="dialog"><button class="secondary" aria-label="Close Friends & Setup">×</button></form>
+    </div>
+    <div class="tabs setup-tabs" role="tablist" aria-label="Friends setup">
+      <button type="button" id="setup-configured-tab" role="tab" aria-selected="true" aria-controls="setup-configured">Configured Friends</button>
+      <button type="button" id="setup-add-tab" role="tab" aria-selected="false" aria-controls="setup-add">+ Add Friend</button>
+    </div>
+    <p id="setup-status" role="status" hidden></p>
+    <div id="setup-configured" role="tabpanel" aria-labelledby="setup-configured-tab">
+      <form id="utility-form" class="setup-card">
+        <label>Utility model <select id="utility-model"><option value="">Off</option></select></label>
+        <p class="subtle">Used when you request an AI title or handoff. Choose an installed $ model to enable AI titles.</p>
+        <div class="setup-buttons"><button type="submit" class="secondary">Save utility model</button></div>
+      </form>
+      <div id="setup-list"></div>
+    </div>
+    <div id="setup-add" role="tabpanel" aria-labelledby="setup-add-tab" hidden>
+      <div id="preset-list" class="preset-list" aria-label="Starter presets"></div>
+      <form id="friend-form">
+        <div class="setup-grid">
+          <label>ID<input name="id" required maxlength="32" pattern="[a-z0-9][a-z0-9_\-]{0,31}" placeholder="my-agent"></label>
+          <label>Display Name<input name="displayName" required maxlength="120"></label>
+          <label>Role<input name="role" required maxlength="120" placeholder="coder"></label>
+          <label>Color<input name="color" type="color" value="#6ca99a"></label>
+          <label class="setup-wide">Command<input name="command" required placeholder="Executable name or absolute local path"></label>
+          <label>Args (one per line)<textarea name="args" rows="2"></textarea></label>
+          <label>Models (one per line)<textarea name="models" rows="2"></textarea></label>
+          <label>Prompt Mode<select name="promptMode"><option value="stdin">Standard input</option><option value="arg">Positional argument</option><option value="flag">Named flag</option></select></label>
+          <label id="prompt-flag-field" hidden>Prompt Flag<input name="promptFlag" placeholder="--message"></label>
+          <p id="windows-prompt-tip" class="setup-wide subtle" hidden>For multi-line prompts on Windows .cmd shims, use Standard input.</p>
+          <label>Model Flag<input name="modelFlag" placeholder="--model"></label>
+          <label>Resume Flag<input name="resumeFlag" placeholder="--resume"></label>
+        </div>
+        <details>
+          <summary>More CLI options</summary>
+          <div class="setup-grid">
+            <label>Workspace Flag<input name="cwdFlag" placeholder="--cwd"></label>
+            <label>Sessions Directory<input name="sessionsDir" placeholder="Absolute local path"></label>
+            <label>Safe Args (one per line)<textarea name="safeArgs" rows="2"></textarea></label>
+            <label>Auto Args (one per line)<textarea name="autoArgs" rows="2"></textarea></label>
+            <label>YOLO Args (one per line)<textarea name="yoloArgs" rows="2"></textarea></label>
+          </div>
+        </details>
+        <div class="setup-buttons"><button type="submit" class="primary">Save friend</button></div>
+      </form>
+    </div>
+    <details id="setup-tips">
+      <summary>Quick setup tips</summary>
+      <ol>
+        <li>Install a CLI and make sure its command is on your PATH.</li>
+        <li>Run that command in a terminal and complete its sign-in or provider setup prompts.</li>
+        <li>For a custom CLI, choose a starter preset in + Add Friend and check the flags against its <code>--help</code>.</li>
+        <li>Run <code>cproc doctor</code> to check which friends are ready, then open the dashboard with <code>cproc serve</code>.</li>
+      </ol>
+    </details>
+  </dialog>
 
   <dialog id="auth">
     <form id="auth-form">

@@ -42,12 +42,16 @@ function slice(fd: number, start: number, length: number): string {
   return buffer.toString('utf8', 0, readSync(fd, buffer, 0, length, start));
 }
 
-export function readText(file: string, max = 256 * 1024, root?: string): string | undefined {
-  return readFile(file, (fd, size) => size <= max ? slice(fd, 0, size) : undefined, root);
+export function readText(file: string, max = 256 * 1024, root?: string, exact = false): string | undefined {
+  return readFile(file, (fd, size) => size <= max ? slice(fd, 0, size) : undefined, root, exact);
 }
 
 export function readTail(file: string, max: number, root: string, exact = false): string | undefined {
   return readFile(file, (fd, size) => slice(fd, Math.max(0, size - max), Math.min(size, max)), root, exact);
+}
+
+export function readHead(file: string, max: number, root: string, exact = false): string | undefined {
+  return readFile(file, (fd, size) => slice(fd, 0, Math.min(size, max)), root, exact);
 }
 
 export function parseJson(value: string): Row | undefined {
@@ -89,8 +93,8 @@ export const stamp = (file: string) => {
 export class SessionCache<T> {
   private values = new Map<string, { stamp: string; data: T }>();
 
-  get(files: string[], parse: (mtime: number) => T | undefined): T | undefined {
-    const key = files[0];
+  get(files: string[], parse: (mtime: number) => T | undefined, scope = ''): T | undefined {
+    const key = scope + '\0' + files[0];
     const stats = files.map(stamp);
     const signature = stats.map(s => s ? s.mtimeMs + ':' + s.size : '-').join('|');
     const previous = this.values.get(key);

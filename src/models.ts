@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { claudeModel } from './adapters/claude.ts';
 import type { Roots } from './config.ts';
 import { quickCommand } from './engine/dispatcher.ts';
-import type { Agent, Model, Session } from './types.ts';
+import type { Agent, Friend, Model, Session } from './types.ts';
 import { entries, readJson, readJsonl, SessionCache } from './utils/jsonl.ts';
 import { isModelId, modelPrice } from '../web/shared.js';
 
@@ -89,7 +89,8 @@ export class ModelCatalog {
     return this.pending;
   }
 
-  pool(agent: Agent, dirs: Roots, sessions: Session[], defaultModel?: string): Model[] {
+  pool(agent: Agent, dirs: Roots, sessions: Session[], friend: Friend): Model[] {
+    const { cli, defaultModel } = friend;
     let models: Model[];
     if (agent === 'antigravity') {
       if (!this.agy.length && (sessions.length !== this.agySessions.length
@@ -109,10 +110,12 @@ export class ModelCatalog {
         this.claudeCheckedAt = Date.now();
       }
       models = this.claude;
-    } else {
+    } else if (agent === 'codex' || agent === 'grok') {
       const file = join(dirs[agent], 'models_cache.json');
       const parse = agent === 'codex' ? parseCodexModels : parseGrokModels;
       models = fileModels.get([file], () => parse(readJson(file, dirs[agent]))) ?? [];
+    } else {
+      models = unique([...(cli?.models ?? []), defaultModel, ...sessions.map(session => session.model)].flatMap(id => model(id)));
     }
     return models.map(item => item.id === defaultModel ? { ...item, isDefault: true } : item);
   }

@@ -1,23 +1,34 @@
-const width = 512, height = 172;
+const width = 512, floorHeight = 172, rowHeight = 43, rowSeats = 12;
 const aisleY = 111;
 const menu = { x: 358, y: 16, width: 59, height: 32 };
 const palette = {
-  antigravity: { hair: '#24202e', skin: '#d79465', shirt: '#2f927c', style: 0 },
-  codex: { hair: '#633527', skin: '#f4bd88', shirt: '#d96b38', style: 1 },
-  claude: { hair: '#b46b38', skin: '#e8ad79', shirt: '#e9b44c', style: 2 },
-  grok: { hair: '#2d233b', skin: '#ad6d55', shirt: '#a688fa', style: 3 },
+  antigravity: { hair: '#24202e', skin: '#d79465', style: 0 },
+  codex: { hair: '#633527', skin: '#f4bd88', style: 1 },
+  claude: { hair: '#b46b38', skin: '#e8ad79', style: 2 },
+  grok: { hair: '#2d233b', skin: '#ad6d55', style: 3 },
 };
-const seating = {
-  antigravity: { idle: [246, 103], work: [67, 78] },
-  codex: { idle: [293, 103], work: [147, 78] },
-  claude: { idle: [434, 147], work: [67, 137] },
-  grok: { idle: [476, 147], work: [147, 137] },
-};
+const idleSeats = [[235, 103], [263, 103], [290, 103], [317, 103], [215, 143], [352, 143],
+  [434, 148], [455, 148], [476, 148], [36, 116], [246, 153], [326, 116]];
+const workSeats = [[67, 78], [147, 78], [67, 137], [147, 137], [377, 150]];
+const planningSeat = [380, 70];
+const annexSeat = index => [23 + index % rowSeats * 42, floorHeight + 33 + Math.floor(index / rowSeats) * rowHeight];
+
+function appearance(agent, accent) {
+  if (Object.hasOwn(palette, agent)) return { ...palette[agent], mug: accent };
+  let hash = 2166136261;
+  for (const letter of agent) hash = Math.imul(hash ^ letter.charCodeAt(0), 16777619);
+  const seed = hash >>> 0;
+  const hairs = ['#30242a', '#68402d', '#a15d32', '#d9a360', '#542c39', '#797080'];
+  const skins = ['#eabb91', '#b87955', '#dda367', '#945a46', '#f3c9ab', '#bb805f'];
+  const mug = '#' + [1, 3, 5].map(i => Math.round((parseInt(accent.slice(i, i + 2), 16) + 232) / 2).toString(16).padStart(2, '0')).join('');
+  return { hair: hairs[seed % hairs.length], skin: skins[(seed >>> 8) % skins.length],
+    style: (seed >>> 16) % 8, apron: ['#362b33', '#f2d196', '#bad3a3', '#bcd2dd'][(seed >>> 21) % 4], mug };
+}
 const labels = { orchestrator: 'Brewing', coder: 'Coding', reviewer: 'Auditing', scout: 'Scouting' };
 const glyphs = {
   A: [2, 5, 7, 5, 5], B: [6, 5, 6, 5, 6], C: [3, 4, 4, 4, 3], D: [6, 5, 5, 5, 6],
   E: [7, 4, 6, 4, 7], G: [3, 4, 5, 5, 3], H: [5, 5, 7, 5, 5], I: [7, 2, 2, 2, 7],
-  L: [4, 4, 4, 4, 7], M: [5, 7, 7, 5, 5], N: [5, 7, 7, 7, 5], O: [7, 5, 5, 5, 7],
+  K: [5, 5, 6, 5, 5], L: [4, 4, 4, 4, 7], M: [5, 7, 7, 5, 5], N: [5, 7, 7, 7, 5], O: [7, 5, 5, 5, 7],
   P: [6, 5, 6, 4, 4], R: [6, 5, 6, 5, 5], S: [3, 4, 7, 1, 6], T: [7, 2, 2, 2, 2],
   U: [5, 5, 5, 5, 7], W: [5, 5, 7, 7, 5], '.': [0, 0, 0, 0, 2],
 };
@@ -120,7 +131,7 @@ function chaise(ctx, x, y, w, h, main) {
   }
 }
 
-function floor(ctx) {
+function floor(ctx, height, annex) {
   rect(ctx, '#58332e', 0, 0, width, 58);
   for (let y = 4; y < 53; y += 6) {
     for (let x = y % 4 ? -9 : 0; x < width; x += 18) {
@@ -200,7 +211,7 @@ function floor(ctx) {
   rect(ctx, '#963f33', 280, 129, 7, 5);
   cup(ctx, 265, 127);
   cup(ctx, 304, 129, '#9cc7b0');
-  for (const [x, y] of Object.values(seating).map(seat => seat.work)) cafeTable(ctx, x, y + 1);
+  for (const [x, y] of workSeats) cafeTable(ctx, x, y + 1);
   rect(ctx, '#56382f', 405, 111, 93, 22);
   rect(ctx, '#75503b', 405, 114, 91, 12);
   rect(ctx, '#d39a57', 407, 113, 88, 3);
@@ -231,25 +242,40 @@ function floor(ctx) {
     rect(ctx, '#bc8c61', x - 7, 136, 14, 5);
     rect(ctx, '#795540', x - 7, 140, 14, 1);
   }
-  rect(ctx, '#53372c', 0, 166, width, 6);
-  rect(ctx, '#795139', 0, 166, width, 1);
+  if (annex.length) {
+    rect(ctx, '#714737', 0, 168, width, 3);
+    rect(ctx, '#b37c52', 0, 171, width, 1);
+  }
+  for (const { target: [x, y], active } of annex) {
+    if (active) {
+      rect(ctx, '#56382f', x - 16, y, 32, 9);
+      rect(ctx, '#bc8858', x - 15, y, 30, 4);
+      cup(ctx, x - 12, y);
+    } else {
+      chaise(ctx, x - 13, y - 17, 26, 19, false);
+    }
+  }
+  rect(ctx, '#53372c', 0, height - 6, width, 6);
+  rect(ctx, '#795139', 0, height - 6, width, 1);
 }
 
-function sprite(ctx, agent, x, y, accent, step = 0, working = false) {
-  const { style, skin, hair } = palette[agent];
+function sprite(ctx, look, x, y, accent, step = 0, working = false) {
+  const { style, skin, hair, apron } = look;
   const ink = '#362629';
   rect(ctx, ink, x + 4, y, 8, 2);
   rect(ctx, ink, x + 2, y + 2, 12, 9);
   rect(ctx, hair, x + 3, y + 1, 10, 7);
   rect(ctx, skin, x + 4, y + 5, 8, 6);
-  rect(ctx, hair, x + 4, y + 2, style === 2 ? 7 : 5, 4);
-  rect(ctx, hair, x + (style % 2 ? 3 : 11), y + 4, 2, style === 3 ? 8 : 5);
+  rect(ctx, hair, x + 4, y + 2, style % 4 === 2 ? 7 : 5, style === 6 ? 2 : 4);
+  rect(ctx, hair, x + (style % 2 ? 3 : 11), y + 4, 2, style % 4 === 3 ? 8 : 5);
+  if (style === 4 || style === 5) rect(ctx, hair, x + (style === 4 ? 1 : 12), y + 1, 3, 4);
   if (style === 0 || style === 3) rect(ctx, ink, x + 4, y + 7, 8, 1);
   rect(ctx, ink, x + 5, y + 8, 1, 1);
   rect(ctx, ink, x + 10, y + 8, 1, 1);
   rect(ctx, '#ac6656', x + 7, y + 10, 2, 1);
   rect(ctx, ink, x + 3, y + 11, 10, 9);
   rect(ctx, accent, x + 4, y + 12, 8, 6);
+  if (apron) rect(ctx, apron, x + (style % 2 ? 7 : 5), y + 14, style % 2 ? 2 : 6, 4);
   rect(ctx, '#ead4b6', x + 7, y + 12, style === 1 ? 2 : 1, 3);
   rect(ctx, skin, x + 2, y + (working && step ? 14 : 16), 2, 2);
   rect(ctx, skin, x + 12, y + (working && !step ? 14 : 16), 2, 2);
@@ -264,7 +290,7 @@ export function portrait(agent, accent) {
   canvas.width = 16;
   canvas.height = 16;
   canvas.setAttribute('aria-hidden', 'true');
-  sprite(canvas.getContext('2d'), agent, 0, 1, accent);
+  sprite(canvas.getContext('2d'), appearance(agent, accent), 0, 1, accent);
   return canvas;
 }
 
@@ -292,10 +318,11 @@ function arc(ctx, from, to, time) {
 export function coffeehouse(canvas, tooltip, describe, select) {
   const ctx = canvas.getContext('2d');
   const backdrop = document.createElement('canvas');
+  let height = floorHeight, scenery = '[]';
   backdrop.width = canvas.width = width;
   backdrop.height = canvas.height = height;
   ctx.imageSmoothingEnabled = false;
-  floor(backdrop.getContext('2d'));
+  floor(backdrop.getContext('2d'), height, []);
   let characters = [], drawOrder = [], handoffs = [], frame = null, last = -Infinity, hovered, focus;
   let shown = true, onScreen = true;
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -333,22 +360,22 @@ export function coffeehouse(canvas, tooltip, describe, select) {
     }
     drawOrder = [...characters].sort((a, b) => a.y - b.y);
     for (const person of drawOrder) {
-      const { agent, x, y, active, walking, color, role, planning } = person;
+      const { agent, x, y, active, walking, color, role, planning, look } = person;
       if (hovered === agent || focus === agent) {
         rect(ctx, '#4d342a', x - 11, y - 1, 22, 4);
         rect(ctx, color, x - 10, y + 1, 20, 1);
       }
-      const bob = !active && !walking && (beat + palette[agent].style * 3) % 24 < 5 ? 1 : 0;
-      sprite(ctx, agent, x - 8, y - 23 - bob, color, walking || active ? Math.floor(beat / 2) % 2 : 0, active && !walking);
+      const bob = !active && !walking && (beat + look.style * 3) % 24 < 5 ? 1 : 0;
+      sprite(ctx, look, x - 8, y - 23 - bob, color, walking || active ? Math.floor(beat / 2) % 2 : 0, active && !walking);
       if (!active && !walking) {
-        cup(ctx, x + 5, y - 8 - bob, color);
-        steam(ctx, x + 7, y - 10, beat + palette[agent].style * 3);
+        cup(ctx, x + 5, y - 8 - bob, look.mug);
+        steam(ctx, x + 7, y - 10, beat + look.style * 3);
       }
       if (active && !walking && !planning) laptop(ctx, x + 6, y - 3, true, beat % 6 < 3);
       if (active) {
-        const tag = (labels[role] || labels[agent === 'codex' ? 'coder' : agent === 'claude' ? 'reviewer' : agent === 'grok' ? 'scout' : 'orchestrator']) + '...';
+        const tag = (Object.hasOwn(labels, role) ? labels[role] : 'Working') + '...';
         const badgeWidth = tag.length * 4 + 5;
-        let left = x - Math.floor(badgeWidth / 2), top = y - 35;
+        let left = Math.min(width - badgeWidth, Math.max(0, x - Math.floor(badgeWidth / 2))), top = y - 35;
         if (left < menu.x + menu.width && left + badgeWidth > menu.x && top < menu.y + menu.height) {
           left = x - badgeWidth - 10;
           top = y - 16;
@@ -424,15 +451,35 @@ export function coffeehouse(canvas, tooltip, describe, select) {
       const time = performance.now();
       handoffs = arcs;
       focus = focused;
-      characters = friends.map(friend => {
-        const previous = characters.find(person => person.agent === friend.agent);
-        const seat = seating[friend.agent];
-        const target = !friend.active ? seat.idle : friend.planning ? [382, 67] : seat.work;
-        if (previous?.target[0] === target[0] && previous.target[1] === target[1]) return { ...previous, ...friend };
-        const start = previous ? [previous.x, previous.y] : seat.idle;
-        return { ...friend, target, x: start[0], y: start[1], movedAt: time,
-          path: [start, [start[0], aisleY], [target[0], aisleY], target] };
+      const previousById = new Map(characters.map(person => [person.agent, person]));
+      let idle = 0, work = 0, overflow = 0, planning = false;
+      characters = friends.filter(friend => friend.enabled).map(friend => {
+        const previous = previousById.get(friend.agent);
+        const planHere = friend.active && friend.planning && !planning;
+        if (planHere) planning = true;
+        const target = (planHere ? planningSeat : friend.active ? workSeats[work++] : idleSeats[idle++]) ?? annexSeat(overflow++);
+        const look = previous?.color === friend.color ? previous.look : appearance(friend.agent, friend.color);
+        if (previous?.target === target || (previous?.target[0] === target[0] && previous.target[1] === target[1])) {
+          return { ...previous, ...friend, look, planning: planHere };
+        }
+        const start = previous ? [previous.x, previous.y] : target;
+        const path = previous ? [start, [start[0], aisleY], [target[0], aisleY], target] : [target];
+        return { ...friend, look, planning: planHere, target, x: start[0], y: start[1], movedAt: time, path };
       });
+      const annex = characters.filter(person => person.target[1] >= floorHeight);
+      const scene = JSON.stringify(annex.map(person => [person.target, person.active]));
+      if (scene !== scenery) {
+        scenery = scene;
+        height = floorHeight + Math.ceil(overflow / rowSeats) * rowHeight;
+        backdrop.height = canvas.height = height;
+        ctx.imageSmoothingEnabled = false;
+        floor(backdrop.getContext('2d'), height, annex);
+      }
+      if (hovered && !characters.some(person => person.agent === hovered)) {
+        tooltip.hidden = true;
+        hovered = undefined;
+        canvas.classList.remove('has-character');
+      }
       if (motion.matches || frame === null) playback();
     },
   };

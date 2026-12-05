@@ -8,6 +8,7 @@ const args = process.argv.slice(2);
 const [major, minor] = process.versions.node.split('.').map(Number);
 const utf8 = { type: 'string' };
 const flag = { type: 'boolean' };
+const clean = value => String(value ?? '').replace(/[\x00-\x1f\x7f]/g, ' ');
 if (major < 22 || (major === 22 && minor < 6)) {
   console.error('Central Proc requires Node.js 22.6 or newer.');
   process.exitCode = 1;
@@ -26,14 +27,33 @@ if (major < 22 || (major === 22 && minor < 6)) {
 
 async function main() {
   const { roots } = await import('../src/config.ts');
-  const { agents } = await import('../src/types.ts');
+  const { isAgentId } = await import('../src/types.ts');
   const { Store } = await import('../src/engine/store.ts');
   const { burn } = await import('../src/engine/usage.ts');
   const { Dispatcher } = await import('../src/engine/dispatcher.ts');
   const { readText } = await import('../src/utils/jsonl.ts');
   const command = args[0] && !args[0].startsWith('-') ? args.shift() : 'serve';
   if (args.includes('--help') || args.includes('-h') || command === 'help') {
-    console.log('Usage\n  cproc [serve] [--port 4310] [--host 127.0.0.1] [--token TOKEN] [--no-open]\n  cproc status [--json]\n  cproc run <agent> [--cwd DIR] (--brief FILE | --prompt TEXT) [--out FILE] [--model MODEL] [--role LABEL] [--parent ID] [--resume ID] [--permission safe|auto|yolo]');
+    console.log('Usage\n  cproc [serve] [--port 4310] [--host 127.0.0.1] [--token TOKEN] [--no-open]\n  cproc status [--json]\n  cproc doctor\n  cproc run <agent> [--cwd DIR] (--brief FILE | --prompt TEXT) [--out FILE] [--model MODEL] [--role LABEL] [--parent ID] [--resume ID] [--permission safe|auto|yolo]');
+    return;
+  }
+  if (command === 'doctor') {
+    parseArgs({ args });
+    const store = new Store();
+    const { friends } = store.status(undefined, false);
+    console.log('Central Proc doctor');
+    console.log('Node.js ' + process.versions.node + ' · Ready');
+    console.log('Global friends file · ' + clean(resolve(store.dirs.central, 'friends.json')));
+    for (const friend of friends) {
+      console.log(clean(friend.displayName) + ' (' + friend.agent + ') · ' + (friend.enabled ? '' : 'Disabled · ')
+        + (friend.binaryPath ? 'Ready · ' + clean(friend.binaryPath) : 'Not found on PATH')
+        + ' · ' + friend.sessionCount + (friend.sessionCount === 1 ? ' session' : ' sessions'));
+      if (!friend.installed) console.log('  Install ' + clean(friend.command) + ', then run it in a terminal and follow its sign-in prompts.');
+    }
+    const example = friends.find(friend => friend.enabled && friend.installed)?.agent ?? '<agent>';
+    console.log('\nLaunch dashboard  cproc serve');
+    console.log('Launch an order   cproc run ' + example + ' --prompt "Hello"');
+    console.log('Add a friend      Open Friends & Setup → + Add Friend, or edit the global friends file above.');
     return;
   }
   if (command === 'status') {
@@ -43,10 +63,10 @@ async function main() {
     const status = store.status();
     if (values.json) return console.log(JSON.stringify(status, null, 2));
     const compact = tokens => Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(tokens);
-    const clean = value => String(value ?? '').replace(/[\x00-\x1f\x7f]/g, ' ');
     const rows = status.friends.map(friend => [
       clean(friend.displayName), !friend.enabled ? 'Disabled' : !friend.installed ? 'Missing' : friend.active ? 'Active' : 'Idle',
       clean(friend.model) || '—', compact(burn(friend.windows['5h'])), compact(burn(friend.windows['7d'])),
+      '~$' + friend.windows['5h'].costUsd.toFixed(2), '~$' + friend.windows['7d'].costUsd.toFixed(2),
       friend.cacheHit['5h'] == null ? '—' : Math.round(friend.cacheHit['5h'] * 100) + '%',
       friend.quotas.map(quota => {
         const minutes = quota.resetsAt && Math.ceil((quota.resetsAt - Date.now()) / 60_000);
@@ -54,8 +74,8 @@ async function main() {
         return clean(quota.label) + ' ' + Math.round(quota.remaining) + '%' + reset;
       }).join(', ') || '—',
     ]);
-    const table = [['Friend', 'Status', 'Model', '5h tokens', '7d tokens', '5h cache', 'Quota remaining'], ...rows];
-    const widths = table[0].map((_, i) => Math.max(...table.map(row => row[i].length)));
+    const table = [['Friend', 'Status', 'Model', '5h tokens', '7d tokens', '5h est.$', '7d est.$', '5h cache', 'Quota remaining'], ...rows];
+    const widths = table[0].map((_, i) => table.reduce((max, row) => Math.max(max, row[i].length), 0));
     console.log('Central Proc\n' + table.map(row => row.map((cell, i) => i === row.length - 1 ? cell : cell.padEnd(widths[i])).join('  ')).join('\n'));
     for (const run of status.activeRuns) console.log('Active order · ' + run.agent + ' · ' + clean(basename(run.cwd)) + ' · ' + run.id.slice(0, 8));
     const ranking = status.recommendedNext.map(item => item.agent + (item.remaining == null ? '' : ' ' + Math.round(item.remaining) + '%') + (item.idle ? '' : ' (busy)'));
@@ -64,7 +84,7 @@ async function main() {
   }
   if (command === 'run') {
     const agent = args.shift();
-    if (!agents.includes(agent)) throw new Error('Choose an agent: ' + agents.join(', ') + '.');
+    if (!isAgentId(agent)) throw new Error('Choose a valid agent ID. Run cproc doctor to list configured friends.');
     const { values } = parseArgs({ args, options: {
       cwd: utf8, brief: utf8, prompt: utf8, out: utf8, model: utf8, role: utf8, parent: utf8, resume: utf8, permission: utf8,
     } });
@@ -73,7 +93,9 @@ async function main() {
     const prompt = values.brief ? readText(resolve(cwd, values.brief), 256 * 1024) : values.prompt;
     if (!prompt?.trim()) throw new Error('Provide a non-empty prompt or a readable brief up to 256 KiB.');
     if (values.permission && !['safe', 'auto', 'yolo'].includes(values.permission)) throw new Error('Permission must be safe, auto, or yolo.');
-    const dispatcher = new Dispatcher(roots().central);
+    const dirs = roots();
+    const store = values.resume ? new Store(cwd, dirs) : undefined;
+    const dispatcher = new Dispatcher(dirs.central, (agent, id) => store?.session(agent + ':' + id));
     const { run, finished } = dispatcher.start({ ...values, agent, cwd, prompt },
       (chunk, stderr) => (stderr ? process.stderr : process.stdout).write(chunk));
     const stop = () => dispatcher.stop(run.id);

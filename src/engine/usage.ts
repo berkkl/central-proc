@@ -1,4 +1,3 @@
-import { agents } from '../types.ts';
 import type { Agent, Quota, Sample, Session, Tokens, Turn } from '../types.ts';
 import { tokenFields } from '../utils/text.ts';
 
@@ -46,6 +45,5 @@ export function headroom(status: { agent: Agent; installed: boolean; enabled: bo
       && (friend.agent !== 'antigravity' || !quota.modelFamily || quota.modelFamily === family))
       .sort((a, b) => a.remaining - b.remaining)[0];
     return { agent: friend.agent, idle: !friend.active, remaining: quota?.remaining ?? null, window: quota?.label };
-  }).sort((a, b) => Number(b.idle) - Number(a.idle) || (b.remaining ?? -1) - (a.remaining ?? -1)
-    || agents.indexOf(a.agent) - agents.indexOf(b.agent));
+  }).sort((a, b) => Number(b.idle) - Number(a.idle) || (b.remaining ?? -1) - (a.remaining ?? -1));
 }

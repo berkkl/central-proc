@@ -1,4 +1,5 @@
 import type { Sample, Session, Tokens, Turn } from '../types.ts';
+export { requestText } from '../../web/shared.js';
 import type { Row } from './jsonl.ts';
 
 export const string = (value: unknown) => typeof value === 'string' ? value : '';
@@ -34,11 +35,6 @@ const legacyPunctuation = new RegExp([...' –—‘’“”•…←→↔'].
 export const fingerprint = (value: string) => unwrap(value).replace(legacyPunctuation, ' ').normalize('NFKC')
   .replace(/[\p{P}\p{S}\s]+/gu, ' ').toLowerCase().slice(0, 240).trim();
 export const displayText = (text: string, limit = 200) => text.replace(/\s+/g, ' ').trim().slice(0, limit);
-export const titleOf = (session: Session) => displayText(
-  (session.title || session.turns.find(turn => turn.prompt)?.prompt || '')
-    .replace(/<\/?(?:command-message|image)\b[^>]*>/gi, ' ')
-) || session.id;
-
 export function sample(usage: Row, at: number, cachedIncluded = false): Sample {
   const cacheRead = number(usage.cache_read_input_tokens ?? usage.cache_read_tokens ?? usage.cached_input_tokens ?? usage.cacheRead);
   const input = number(usage.input_tokens ?? usage.prompt_tokens ?? usage.input);

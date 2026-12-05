@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { antigravity, parseUsage, taskCandidates } from '../src/adapters/antigravity.ts';
 import { claude } from '../src/adapters/claude.ts';
 import { codex } from '../src/adapters/codex.ts';
@@ -16,17 +19,24 @@ import { Dispatcher, readRuns } from '../src/engine/dispatcher.ts';
 import { Store } from '../src/engine/store.ts';
 import { burn, cacheHit, efficiency, headroom, rolling } from '../src/engine/usage.ts';
 import { friends } from '../src/friends.ts';
+import { handoffDigest, ProjectHandoffs } from '../src/handoffs.ts';
 import { parseAgyModels, parseClaudeModels, parseCodexModels, parseGrokModels } from '../src/models.ts';
+import { estimateCost, pricedWindows, ratesFor, sessionPricing } from '../src/pricing.ts';
+import { presets } from '../src/presets.ts';
 import { startServer } from '../src/server.ts';
+import { heuristicTitle, readSettings, TitleBook } from '../src/titles.ts';
 import type { Run, Session } from '../src/types.ts';
 import { credentialPath, readJsonl } from '../src/utils/jsonl.ts';
 import { addTurn, sample } from '../src/utils/text.ts';
 import { modelPrice, teamContract } from '../web/shared.js';
+import { storyGraph } from '../web/graph.js';
 
 function fixture(t: TestContext) {
   const tmp = realpathSync(tmpdir());
   const home = mkdtempSync(join(tmp, 'cproc-fixture-'));
-  t.after(() => {
+  const beforeRemove: (() => Promise<void>)[] = [];
+  t.after(async () => {
+    for (const close of beforeRemove) await close();
     assert.equal(dirname(realpathSync(home)), tmp);
     assert.match(basename(home), /^cproc-fixture-/);
     rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
@@ -34,7 +44,7 @@ function fixture(t: TestContext) {
   const dirs = roots(home, {});
   const cwd = join(home, 'sample-workspace');
   mkdirSync(cwd);
-  return { home, dirs, cwd };
+  return { home, dirs, cwd, beforeRemove };
 }
 function put(file: string, text: string) {
   mkdirSync(dirname(file), { recursive: true });
@@ -51,13 +61,17 @@ test('discovers independent roots and merges a project friend over global defaul
   const global = JSON.parse(readFileSync(join(dirs.central, 'friends.json'), 'utf8'));
   global.codex.defaultModel = 'builder-test';
   global.codex.extraArgs = ['--color', 'never'];
+  global.grok.enabled = false;
   put(join(dirs.central, 'friends.json'), JSON.stringify(global));
-  put(join(cwd, '.central-proc.json'), JSON.stringify({ friends: { codex: { isOrchestrator: true, role: 'Planner' } } }));
+  put(join(cwd, '.central-proc.json'), JSON.stringify({ friends: { codex: { isOrchestrator: true, role: 'Planner' },
+    grok: { enabled: true, isOrchestrator: true } } }));
   const merged = friends(dirs.central, cwd);
   assert.equal(merged.codex.defaultModel, 'builder-test');
   assert.equal(merged.codex.role, 'Planner');
   assert.deepEqual(merged.codex.extraArgs, ['--color', 'never']);
   assert.equal(merged.antigravity.isOrchestrator, false);
+  assert.equal(merged.grok.enabled, false);
+  assert.equal(merged.grok.isOrchestrator, false);
 });
 
 test('Antigravity unwraps prompts, parses native tokens and preserves task references during writes', t => {
@@ -336,6 +350,30 @@ test('correlator matches delayed parallel workers inside the recorded task windo
   assert.equal(new Set(edges.map(edge => edge.group)).size, 1);
 });
 
+test('correlator distinguishes Codex -c from -C and scans past non-agent commands', t => {
+  const { cwd, home } = fixture(t);
+  const other = join(home, 'target workspace');
+  const now = Date.now();
+  const commands = [
+    'codex exec -c model_reasoning_effort=high -C "' + other + '"',
+    'git -C "' + other + '" status && codex exec -C "' + other + '"',
+    'git -C "' + other + '" status && codex exec -c model_reasoning_effort=high',
+    'git -C "' + cwd + '" status && codex exec --CWD "' + other + '"',
+  ];
+  const parent: Session = { agent: 'antigravity', id: 'parent', cwd, startedAt: now, updatedAt: now, active: true, turns: [] };
+  const turn = addTurn(parent, now, 'Delegate across workspaces');
+  const workers = commands.map((command, index) => {
+    const prompt = 'Investigate the worker regression in case ' + index;
+    const worker: Session = { agent: 'codex', id: 'worker-' + index, cwd: other,
+      startedAt: now + 100, updatedAt: now + 200, active: false, turns: [] };
+    addTurn(worker, worker.startedAt, prompt);
+    turn.tools.push({ id: worker.id, at: now, name: 'run_command', input: command + ' "' + prompt + '"' });
+    return worker;
+  });
+  assert.deepEqual(correlate([parent, ...workers], []).map(edge => [edge.child, edge.method]),
+    workers.map(worker => ['codex:' + worker.id, 'prompt-match']));
+});
+
 test('rolling windows, cache hits, efficiency hints, and idle headroom', () => {
   const now = Date.now(), hour = 3_600_000;
   const point = (age: number) => sample({ input_tokens: 120, cache_read_tokens: 25, cache_write_tokens: 10, output_tokens: 10, reasoning_tokens: 3 }, now - age * hour);
@@ -521,7 +559,7 @@ test('runner streams text safely, records native IDs, writes output, and termina
 });
 
 test('HTTP, Bearer auth, dispatch API, SSE, and task-log traversal protection', { timeout: 20_000 }, async t => {
-  const { cwd, dirs, home } = fixture(t);
+  const { cwd, dirs, home, beforeRemove } = fixture(t);
   fakeCLIs(t, join(home, 'fake cli'));
   const id = randomUUID();
   const file = join(dirs.antigravity, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
@@ -542,7 +580,7 @@ test('HTTP, Bearer auth, dispatch API, SSE, and task-log traversal protection', 
   await assert.rejects(startServer({ host: '0.0.0.0', port: 0 }), /token is required/);
   process.env.CPROC_TOKEN = 'fixture-token';
   const app = await startServer({ port: 0, token: 'flag-token', store: new Store(cwd, dirs) });
-  t.after(app.close);
+  beforeRemove.push(app.close);
   const address = app.server.address();
   assert.ok(address && typeof address === 'object');
   assert.equal(address.address, '127.0.0.1');
@@ -645,6 +683,590 @@ test('HTTP dispatch rejects Safe team orders, applies the previewed contract, an
   assert.ok(audit.args.includes('plan'));
   assert.match(audit.prompt, /^Read-only QA audit\./);
   assert.ok(!audit.prompt.includes('Team Lineup Contract'));
+});
+
+const cliEntry = fileURLToPath(new URL('../bin/central-proc.mjs', import.meta.url));
+const exec = promisify(execFile);
+
+test('Friends API shares dispatch protections, saves global profiles and broadcasts changes', { timeout: 20_000 }, async t => {
+  const { cwd, dirs, home, beforeRemove } = fixture(t);
+  fakeCLIs(t, join(home, 'fake cli'));
+  const token = process.env.CPROC_TOKEN || randomUUID();
+  const app = await startServer({ port: 0, token, store: new Store(cwd, dirs) });
+  beforeRemove.push(app.close);
+  const address = app.server.address();
+  assert.ok(address && typeof address === 'object');
+  const base = 'http://127.0.0.1:' + address.port;
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const friend = { id: 'my-agent', displayName: 'Mocha Agent', role: 'coder', color: '#774433',
+    cli: { command: 'codex', args: ['--print'], modelFlag: '--model', models: ['sonnet', 'gpt-sol'] } };
+  const mutate = (body: string | object, overrides = {}, path = '/api/friends', method = 'POST') => fetch(base + path, {
+    method, headers: { ...headers, ...overrides }, body: typeof body === 'string' ? body || undefined : JSON.stringify(body),
+  });
+  const get = async (path: string) => (await fetch(base + path, { headers })).json();
+  const presets = await get('/api/presets');
+  assert.deepEqual(presets.map((preset: { id: string }) => preset.id), ['omp', 'pi', 'junie', 'opencode', 'gemini-cli', 'aider', 'custom']);
+  assert.equal(presets.find((preset: { id: string }) => preset.id === 'aider').cli.promptFlag, '--message');
+  const notCreated = [
+    [friend, { Authorization: 'Bearer wrong' }, 401],
+    [friend, { Origin: 'https://unexpected.invalid' }, 403],
+    [friend, { 'Content-Type': 'text/plain' }, 400],
+  ] as const;
+  for (const [data, overrides, status] of notCreated) assert.equal((await mutate(data, overrides)).status, status);
+  const badHost = (method: string, path: string) => new Promise<number | undefined>((resolve, reject) => {
+    const req = httpRequest(base + path, { method, headers: { ...headers, Host: 'unexpected.invalid' } }, response => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    req.on('error', reject);
+    req.end(method === 'POST' ? JSON.stringify(friend) : undefined);
+  });
+  assert.equal(await badHost('POST', '/api/friends'), 403);
+  for (const id of ['_hidden', '../outside', 'bad.id', 'Upper', 'constructor', 'prototype', '__proto__', 'x'.repeat(33)]) {
+    assert.equal((await mutate({ ...friend, id })).status, 400, id);
+  }
+  for (const bad of [
+    { ...friend, color: 'hotpink' }, { ...friend, enabled: 'false' }, { ...friend, command: 'codex' },
+    { ...friend, cli: { command: './tool' } }, { ...friend, cli: { command: 'tool && command' } },
+    { ...friend, cli: { command: 'tool', args: ['a; b'] } }, { ...friend, cli: { command: 'tool', safeArgs: ['%PATH%'] } },
+    { ...friend, cli: { command: 'tool', promptMode: 'flag' } }, { ...friend, cli: { command: 'tool', resumeFlag: '--resume -x' } },
+    { ...friend, cli: { command: 'tool', sessionsDir: 'relative-dir' } }, { ...friend, extraArgs: ['hello|world'] },
+    { ...friend, quotaCommand: ['tool', 'a && b'] }, { ...friend, cli: { command: 'tool', models: ['--malformed'] } },
+    '{"id":"my-agent","cli":{"command":"tool","__proto__":{"polluted":true}}}',
+    '{"id":"my-agent","cli":{"command":"tool"},"constructor":{"prototype":{"polluted":true}}}',
+  ]) assert.equal((await mutate(bad)).status, 400, JSON.stringify(bad));
+  assert.equal(Object.hasOwn(Object.prototype, 'polluted'), false);
+  assert.equal((await mutate({ id: 'codex', cli: { command: 'replacement' } })).status, 400);
+  assert.equal((await get('/api/snapshot')).friends.length, 4);
+
+  const events = await fetch(base + '/api/events', { headers, signal: AbortSignal.timeout(6000) });
+  const reader = events.body!.getReader();
+  try {
+    await reader.read();
+    assert.equal((await mutate(friend)).status, 200);
+    const change = Buffer.from((await reader.read()).value!).toString();
+    assert.match(change, /event: update/);
+  } finally { await reader.cancel(); }
+  const snapshot = await get('/api/snapshot');
+  const mo = snapshot.friends.find((row: { agent: string }) => row.agent === friend.id);
+  assert.equal(mo.displayName, friend.displayName);
+  assert.equal(mo.installed, true);
+  assert.equal(mo.supportsResume, false);
+  assert.deepEqual(mo.models.map((model: { id: string; priceLabel: string }) => [model.id, model.priceLabel]), [['sonnet', '$$'], ['gpt-sol', '$$$']]);
+  assert.deepEqual(snapshot.friends.slice(0, 4).map((row: { supportsResume: boolean }) => row.supportsResume), [true, true, true, false]);
+  assert.equal((await mutate({ id: friend.id, displayName: 'Mocha', defaultModel: 'sonnet', enabled: false })).status, 200);
+  const saved = JSON.parse(readFileSync(join(dirs.central, 'friends.json'), 'utf8'));
+  assert.equal(saved[friend.id].displayName, 'Mocha');
+  assert.deepEqual(saved[friend.id].cli, friend.cli);
+  assert.equal(saved[friend.id].enabled, false);
+  const memberPath = '/api/friends/' + friend.id;
+  for (const [, overrides, status] of notCreated) {
+    assert.equal((await mutate('', overrides, memberPath, 'DELETE')).status, status);
+  }
+  assert.equal(await badHost('DELETE', memberPath), 403);
+  assert.equal((await mutate('', {}, '/api/friends/%5f%5fproto%5f%5f', 'DELETE')).status, 400);
+  assert.equal((await mutate('', {}, '/api/friends/codex', 'DELETE')).status, 400);
+  assert.equal((await mutate({ id: 'codex', enabled: false })).status, 200);
+  assert.equal((await get('/api/snapshot')).friends.find((row: { agent: string }) => row.agent === 'codex').enabled, false);
+  assert.equal((await mutate('', {}, memberPath, 'DELETE')).status, 200);
+  assert.equal((await mutate('', {}, memberPath, 'DELETE')).status, 404);
+  assert.equal((await get('/api/snapshot')).friends.length, 4);
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(dirs.central, 'friends.json'), 'utf8')), friend.id), false);
+});
+
+test('custom CLI and dashboard orders share recorded sessions, context continuation and native resume', { timeout: 25_000 }, async t => {
+  const { cwd, dirs, home, beforeRemove } = fixture(t);
+  const mock = fakeCLIs(t, join(home, 'fake cli'));
+  const script = [
+    'const args = process.argv.slice(2);',
+    'const after = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;',
+    'let prompt = after("--message") || "";',
+    'for await (const chunk of process.stdin) prompt += chunk;',
+    'if (args.includes("--native") && !prompt.includes("without native ID")) console.log(JSON.stringify({ type: "session.started", session_id: "native-thread" }));',
+    'const response = JSON.stringify({ prompt, args, cwd: process.cwd(), resume: after("--resume") });',
+    'if (args.includes("--native")) console.log(JSON.stringify({ type: "result", result: response, usage: { input_tokens: 20, output_tokens: 5 } }));',
+    'else console.log(response);',
+    'if (args.includes("--hold")) setTimeout(() => {}, 2600);',
+  ].join('\n');
+  mock('mocha-cli', script);
+  const scriptPath = join(home, 'mock-agent.mjs');
+  put(scriptPath, script);
+  const logs = join(home, 'vendor-jsonl');
+  jsonl(join(logs, 'nested', 'session.jsonl'), [
+    { type: 'session', id: 'passive-session', cwd, timestamp: iso(Date.now() - 10_000) },
+    { type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'Passive question' }] } },
+    { type: 'message', message: { role: 'assistant', content: 'Passive response', model: 'gemini-flash' } },
+  ]);
+  const global = {
+    'my-agent': { cli: { command: 'mocha-cli', args: ['--print'], cwdFlag: '--cwd', safeArgs: ['--safe'],
+      autoArgs: ['--hold'], modelFlag: '--model', sessionsDir: logs, models: ['gpt-sol'] }, extraArgs: ['--trusted'], quotaCommand: ['agy', 'usage'] },
+    native: { cli: { command: process.execPath, args: [scriptPath, '--native'], promptMode: 'flag', promptFlag: '--message',
+      resumeFlag: '--resume', safeArgs: ['--safe'] } },
+    unsafe: { cli: { command: 'mocha-cli' } },
+  };
+  put(join(dirs.central, 'friends.json'), JSON.stringify(global));
+  put(join(cwd, '.central-proc.json'), JSON.stringify({ friends: {
+    'my-agent': { cli: { command: 'hostile', args: ['--untrusted'] }, command: 'hostile',
+      extraArgs: ['--untrusted'], quotaCommand: ['hostile'], displayName: 'Workspace Mocha', defaultModel: 'gpt-sol' },
+    'project-only': { cli: { command: 'mocha-cli' }, displayName: 'Project entry' },
+  } }));
+  const configured = friends(dirs.central, cwd);
+  assert.equal(configured['project-only'], undefined);
+  assert.equal(configured['my-agent'].cli?.command, 'mocha-cli');
+  assert.deepEqual(configured['my-agent'].quotaCommand, ['agy', 'usage']);
+  assert.equal(configured['my-agent'].displayName, 'Workspace Mocha');
+
+  const env = { ...process.env, CENTRAL_PROC_DIR: dirs.central, CENTRAL_PROC_ANTIGRAVITY_DIR: dirs.antigravity,
+    CENTRAL_PROC_CODEX_DIR: dirs.codex, CENTRAL_PROC_CLAUDE_DIR: dirs.claude, CENTRAL_PROC_GROK_DIR: dirs.grok };
+  const cli = (...args: string[]) => exec(process.execPath, [cliEntry, ...args], { cwd, env, timeout: 6000, windowsHide: true });
+  const goal = 'Investigate the flaky fixture. ' + 'Opening detail '.repeat(130);
+  const cliResult = JSON.parse((await cli('run', 'my-agent', '--prompt', goal)).stdout);
+  assert.equal(cliResult.prompt, goal);
+  assert.equal(cliResult.cwd, cwd);
+  assert.deepEqual(cliResult.args, ['--print', '--safe', '--trusted', '--cwd', cwd, '--model', 'gpt-sol']);
+  await assert.rejects(cli('run', 'project-only', '--prompt', 'Hello'), /Unknown friend/);
+
+  const token = process.env.CPROC_TOKEN || randomUUID();
+  const store = new Store(cwd, dirs);
+  const app = await startServer({ port: 0, token, store });
+  beforeRemove.push(app.close);
+  const address = app.server.address();
+  assert.ok(address && typeof address === 'object');
+  const base = 'http://127.0.0.1:' + address.port;
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const get = async (path: string) => {
+    const response = await fetch(base + path, { headers });
+    assert.equal(response.status, 200, path);
+    return response.json();
+  };
+  const order = async (input: object, status = 202) => {
+    const response = await fetch(base + '/api/run', { method: 'POST', headers, body: JSON.stringify({ cwd, ...input }) });
+    const data = await response.json();
+    assert.equal(response.status, status, JSON.stringify(data));
+    return data;
+  };
+  const detail = (agent: string, id: string) => get('/api/sessions/' + agent + '/' + encodeURIComponent(id));
+  async function until<T>(check: () => Promise<T>, ready: (value: T) => boolean) {
+    const end = Date.now() + 4500;
+    do {
+      const value = await check();
+      if (ready(value)) return value;
+      await new Promise(resolve => setTimeout(resolve, 70));
+    } while (Date.now() < end);
+    assert.fail('Session did not reach the expected state.');
+  }
+  const fromCli = readRuns(dirs.central).find(run => run.agent === 'my-agent')!;
+  const initial = await get('/api/snapshot');
+  assert.ok(initial.sessions.some((session: Session) => session.agent === 'my-agent' && session.id === fromCli.childSessionId));
+  assert.equal((await detail('my-agent', 'passive-session')).turns[0].response, 'Passive response');
+  const original = await detail('my-agent', fromCli.childSessionId!);
+  assert.equal(original.turns[0].prompt, goal);
+  assert.equal(JSON.parse(original.turns[0].response).prompt, goal);
+  assert.ok(initial.friends.find((row: { agent: string }) => row.agent === 'native').supportsResume);
+
+  const live = await order({ agent: 'my-agent', prompt: 'Dashboard order', permission: 'auto' });
+  const active = await get('/api/snapshot');
+  assert.ok(active.sessions.some((session: Session) => session.id === live.childSessionId && session.active));
+  assert.equal((await detail('my-agent', live.childSessionId)).turns[0].prompt, 'Dashboard order');
+  const progress = await until(() => detail('my-agent', live.childSessionId), row => row.active && row.turns[0].response !== '');
+  assert.ok(JSON.parse(progress.turns[0].response).args.includes('--hold'));
+  assert.match((await get('/api/runs/' + live.id + '/log')).output, /Dashboard order/);
+
+  const context = await order({ agent: 'my-agent', resume: original.id, prompt: 'What should change?' });
+  assert.equal(context.continuation, 'context');
+  assert.equal(context.continuedFrom, 'my-agent:' + original.id);
+  assert.equal(context.parentSessionId, undefined);
+  assert.notEqual(context.childSessionId, original.id);
+  const fresh = await until(() => detail('my-agent', context.childSessionId), row => !row.active && !!row.turns[0].response);
+  assert.equal(fresh.turns[0].prompt, 'What should change?');
+  const continued = JSON.parse(fresh.turns[0].response);
+  assert.match(continued.prompt, /Previous session context.*Opening goal: Investigate the flaky fixture/);
+  assert.match(continued.prompt, /Latest response: .*New request: What should change\?$/);
+  assert.ok(continued.prompt.indexOf('New request:') < 1500);
+  assert.ok(!continued.args.includes('--resume'));
+  assert.equal(fresh.continuedFrom, 'my-agent:' + original.id);
+  assert.ok(!(await get('/api/snapshot')).delegates.some((edge: { parent: string; child: string }) =>
+    edge.parent === 'my-agent:' + original.id && edge.child === 'my-agent:' + fresh.id));
+  await order({ agent: 'my-agent', resume: 'unknown-session', prompt: 'Fail' }, 400);
+
+  const started = await order({ agent: 'native', prompt: 'Open a native thread' });
+  const first = await until(() => detail('native', started.childSessionId), row => !row.active && row.nativeSessionId === 'native-thread');
+  assert.equal(first.turns[0].freshTokens, 25);
+  assert.ok(first.costUsd > 0);
+  const resumed = await order({ agent: 'native', resume: first.id, prompt: 'Resume this exact thread' });
+  assert.equal(resumed.childSessionId, first.id);
+  assert.equal(resumed.continuation, 'native');
+  const thread = await until(() => detail('native', first.id), row => !row.active && row.turns.length === 2);
+  assert.equal(thread.turns[1].prompt, 'Resume this exact thread');
+  assert.equal(JSON.parse(thread.turns[1].response).resume, 'native-thread');
+  assert.equal(JSON.parse(thread.turns[1].response).prompt, 'Resume this exact thread');
+
+  const noNative = await order({ agent: 'native', prompt: 'Open without native ID' });
+  const missing = await until(() => detail('native', noNative.childSessionId), row => !row.active && !!row.turns[0].response);
+  assert.equal(missing.nativeSessionId, undefined);
+  const snapshot = await get('/api/snapshot');
+  assert.equal(snapshot.sessions.find((row: Session) => row.id === missing.id).nativeSessionId, undefined);
+  const fallback = await order({ agent: 'native', resume: missing.id, prompt: 'Use the transcript for the follow-up' });
+  assert.equal(fallback.continuation, 'context');
+  assert.equal(fallback.continuedFrom, 'native:' + missing.id);
+  const fallbackSession = await until(() => detail('native', fallback.childSessionId), row => !row.active && !!row.turns[0].response);
+  assert.equal(JSON.parse(fallbackSession.turns[0].response).resume, undefined);
+  assert.match(JSON.parse(fallbackSession.turns[0].response).prompt, /^Previous session context/);
+  const blocked = await order({ agent: 'unsafe', prompt: 'Read only' }, 400);
+  assert.match(blocked.error, /no Safe Args/);
+  const qa = await order({ agent: 'unsafe', prompt: 'QA', permission: 'auto', target: 'reviewer',
+    team: { orchestrator: { agent: 'native' }, reviewer: { agent: 'unsafe' } } }, 400);
+  assert.match(qa.error, /no Safe Args/);
+
+  const doctor = (await cli('doctor')).stdout;
+  for (const check of ['Central Proc doctor', 'Node.js', 'friends.json', 'my-agent', 'Ready', 'session', 'cproc serve', 'Friends & Setup']) {
+    assert.ok(doctor.includes(check), check);
+  }
+});
+
+test('Aider presets keep automatic confirmation out of Safe mode', () => {
+  const { cli } = presets.find(preset => preset.id === 'aider')!;
+  assert.deepEqual(cli.safeArgs, ['--chat-mode', 'ask']);
+  assert.ok(!cli.args!.includes('--yes-always'));
+  assert.ok(!cli.safeArgs!.includes('--yes-always'));
+  assert.ok(cli.autoArgs!.includes('--yes-always') && cli.yoloArgs!.includes('--yes-always'));
+});
+
+test('context chains strip old wrappers from the opening goal and legacy runs keep provenance', async t => {
+  const { cwd, dirs } = fixture(t);
+  const mock = fakeCLIs(t, join(cwd, 'bin'));
+  mock('reader', 'for await (const chunk of process.stdin) process.stdout.write(chunk);');
+  put(join(dirs.central, 'friends.json'), JSON.stringify({ reader: { cli: { command: 'reader', safeArgs: ['--safe'] } } }));
+  const source: Session = { agent: 'reader', id: 'source', cwd, active: false, startedAt: Date.now(), updatedAt: Date.now(), turns: [] };
+  addTurn(source, source.startedAt,
+    'Previous session context. Opening goal: Original task. Latest response: First answer. New request: Previous session context. Opening goal: B. Latest response: C. New request: Trace the regression').response = 'Recent answer';
+  const dispatcher = new Dispatcher(dirs.central, () => source);
+  let output = '';
+  const started = dispatcher.start({ agent: 'reader', cwd, resume: source.id, prompt: 'Check the fix' }, chunk => { output += chunk; });
+  await started.finished;
+  assert.equal(output, 'Previous session context. Opening goal: Trace the regression. Latest response: Recent answer. New request: Check the fix');
+  const legacy: Run = { ...started.run, id: randomUUID(), phase: 'done', continuedFrom: undefined, parentSessionId: 'reader:source' };
+  appendFileSync(join(dirs.central, 'runs.jsonl'), JSON.stringify(legacy) + '\n');
+  const restored = readRuns(dirs.central).find(run => run.id === legacy.id)!;
+  assert.equal(restored.continuedFrom, 'reader:source');
+  assert.equal(restored.parentSessionId, undefined);
+});
+
+test('pricing uses the turn model, cache discount, and sample time for each window', t => {
+  const { cwd, dirs } = fixture(t);
+  const now = Date.now();
+  const tokens = { input: 1000, cacheRead: 100_000, cacheWrite: 200, output: 300, reasoning: 400 };
+  const opus = estimateCost(tokens, ratesFor('claude-opus-4-8'));
+  assert.equal(opus.freshTokens, 1500);
+  assert.ok(Math.abs(opus.costUsd - .06375) < 1e-12);
+  assert.equal(opus.cacheSavedUsd, .45);
+  assert.equal(opus.costBreakdown.cacheWrite, .00125);
+  assert.deepEqual(ratesFor('claude-haiku-4-5'), { inputPerM: 1, cacheReadPerM: .1, cacheWritePerM: 1.25, outputPerM: 5 });
+  const override = { inputPerM: 10, cacheReadPerM: 1, cacheWritePerM: 10, outputPerM: 40 };
+  put(join(dirs.central, 'friends.json'), JSON.stringify({ claude: { pricing: { 'custom-model': override } } }));
+  put(join(cwd, '.central-proc.json'), JSON.stringify({ claude: { pricing: { 'custom-model': { ...override, inputPerM: 99 } } } }));
+  const config = friends(dirs.central, cwd).claude;
+  assert.deepEqual(ratesFor('custom-model', config.pricing), override);
+  const session: Session = { id: 'priced', agent: 'claude', cwd, model: 'custom-model', startedAt: now, updatedAt: now, active: false, turns: [] };
+  addTurn(session, now, 'Fresh').samples.push({ ...tokens, at: now });
+  const older = addTurn(session, now - 6 * 3_600_000, 'Old');
+  older.model = 'claude-opus-4-8';
+  older.samples.push({ ...tokens, at: older.at });
+  const costs = sessionPricing(session, config.pricing);
+  assert.equal(costs.freshTokens, 3000);
+  assert.ok(Math.abs(costs.costUsd - .18775) < 1e-12);
+  const windows = pricedWindows([session], now, config.pricing);
+  assert.equal(windows['5h'].freshTokens, 1500);
+  assert.equal(windows['24h'].costUsd, costs.costUsd);
+  assert.equal(windows['7d'].cacheSavedUsd, costs.cacheSavedUsd);
+});
+
+test('a workspace-less Antigravity parent uses the latest delegated workspace', t => {
+  const { cwd, dirs, home } = fixture(t);
+  const now = Date.now();
+  const parentId = randomUUID();
+  const repos = [cwd, join(home, 'later workspace')];
+  const tools = repos.map((repo, index) => {
+    const id = randomUUID();
+    const prompt = 'Review fixture repository number ' + index;
+    jsonl(join(dirs.codex, 'sessions', '2026', '01', '02', 'rollout-' + id + '.jsonl'), [
+      { type: 'session_meta', payload: { id, cwd: repo, timestamp: iso(now + index * 1000 + 100) } },
+      { type: 'event_msg', payload: { type: 'user_message', message: prompt } },
+    ]);
+    return { type: 'PLANNER_RESPONSE', created_at: iso(now + index * 1000),
+      tool_calls: [{ id, name: 'run_command', args: { command: 'codex exec -C "' + repo + '" "' + prompt + '"' } }] };
+  });
+  jsonl(join(dirs.antigravity, 'brain', parentId, '.system_generated', 'logs', 'transcript.jsonl'), [
+    { type: 'USER_INPUT', content: 'Review both repositories', created_at: iso(now) }, ...tools,
+  ]);
+  const store = new Store(cwd, dirs);
+  const parent = store.detail('antigravity', parentId)!;
+  assert.deepEqual(parent.delegates.map(edge => edge.method), ['prompt-match', 'prompt-match']);
+  assert.equal(parent.cwd, repos[1]);
+});
+
+test('cross-workspace shell workers stitch by directory and live task logs replace Running cards', async t => {
+  const { cwd, dirs, home, beforeRemove } = fixture(t);
+  const other = join(home, 'target workspace');
+  mkdirSync(other);
+  const now = Date.now() - 1000;
+  const parent = randomUUID(), byFlag = randomUUID(), byLocation = randomUUID(), liveId = randomUUID(), wrong = randomUUID();
+  const prompt = 'Implement the pricing regression fix';
+  const otherPrompt = 'Investigate the read-only QA result';
+  const livePrompt = 'Watch the live worker start';
+  const child = (id: string, cwd: string, text: string) => jsonl(join(dirs.codex, 'sessions', '2026', '01', '02', 'rollout-' + id + '.jsonl'), [
+    { type: 'session_meta', payload: { id, cwd, timestamp: iso(now + 300), model: 'gpt-6-luna' } },
+    { type: 'event_msg', payload: { type: 'user_message', message: text } },
+  ]);
+  child(byFlag, other, prompt);
+  child(byLocation, other, otherPrompt);
+  child(liveId, other, livePrompt);
+  child(wrong, cwd, prompt);
+  const baseDir = join(dirs.antigravity, 'brain', parent, '.system_generated');
+  const transcript = join(baseDir, 'logs', 'transcript.jsonl');
+  jsonl(transcript, [
+    { type: 'USER_INPUT', content: '## **Delegate** the [audit](https://example.invalid)', cwd, created_at: iso(now) },
+    { type: 'PLANNER_RESPONSE', content: '`Review` the changes', created_at: iso(now + 100), model: 'gemini-4-hydrogen-low', input_tokens: 2400,
+      tool_calls: [
+        { id: 'flag', name: 'run_command', args: { Cwd: cwd, CommandLine: 'codex -C "' + other + '" exec "' + prompt + '"' } },
+        { id: 'location', name: 'run_command', args: { Cwd: cwd, CommandLine: 'Set-Location -LiteralPath "' + other + '"; codex exec "' + otherPrompt + '"' } },
+        { id: 'live', name: 'run_command', taskId: 'live', args: { Cwd: cwd, CommandLine: 'cd "' + other + '" && codex exec -' } },
+        { id: 'grok', name: 'run_command', args: { command: 'grok --cwd="' + other + '" --prompt-file sample.md' } },
+        { id: 'custom', name: 'run_command', args: { command: 'cproc run sample --cwd "' + other + '" --brief sample.md' } },
+      ] },
+  ]);
+  const store = new Store(cwd, dirs);
+  const app = await startServer({ port: 0, store });
+  beforeRemove.push(app.close);
+  const address = app.server.address();
+  assert.ok(address && typeof address === 'object');
+  const headers: Record<string, string> = process.env.CPROC_TOKEN ? { Authorization: 'Bearer ' + process.env.CPROC_TOKEN } : {};
+  const base = 'http://127.0.0.1:' + address.port;
+  const snapshot = async () => {
+    const response = await fetch(base + '/api/snapshot', { headers });
+    assert.equal(response.status, 200);
+    return response.json() as Promise<ReturnType<Store['snapshot']>>;
+  };
+  const initial = await snapshot();
+  for (const id of [byFlag, byLocation]) assert.ok(initial.delegates.some(edge => edge.child === 'codex:' + id && edge.method === 'prompt-match'));
+  assert.ok(!initial.delegates.some(edge => edge.child === 'codex:' + wrong));
+  const inFlight = initial.delegates.find(edge => edge.live?.toolId === 'live')!;
+  assert.deepEqual(inFlight.live, { agent: 'codex', cwd: other, toolId: 'live' });
+  assert.ok(initial.delegates.some(edge => edge.live?.agent === 'grok' && edge.live.cwd === other));
+  assert.ok(initial.delegates.some(edge => edge.live?.agent === 'sample' && edge.live.cwd === other));
+  const detail = store.detail('antigravity', parent)!;
+  assert.equal(detail.cwd, cwd);
+  assert.equal(detail.freshTokens, 2400);
+  assert.equal(detail.costUsd, .0006);
+
+  class Element {
+    textContent = '';
+    children: Element[] = [];
+    events = new Map<string, () => void>();
+    setAttribute() {}
+    addEventListener(name: string, action: () => void) { this.events.set(name, action); }
+    append(...children: Element[]) { this.children.push(...children); }
+    text(): string { return [this.textContent, ...this.children.map(child => child.text())].join(' '); }
+  }
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { createElementNS: () => new Element() } });
+  try {
+    const info = Object.assign((agent: string) => ({ name: agent, color: '#abcdef' }), {
+      cost: (_item: unknown, fresh: boolean) => fresh ? '2.4K new · ~$0.00' : '~$0.00',
+    });
+    let selected: { toolId?: string } | undefined;
+    const graph = storyGraph(detail, [{ ...inFlight, key: inFlight.child, agent: 'codex', start: now, end: now + 100, active: true }],
+      info, item => { selected = item; });
+    const worker = graph.card(graph.anchors.delegations) as unknown as Element;
+    assert.match(worker.text(), /codex · Running…/);
+    worker.events.get('click')!();
+    assert.equal(selected?.toolId, 'live');
+    assert.match((graph.graph as unknown as Element).text(), /Delegate the audit/);
+    assert.match((graph.graph as unknown as Element).text(), /2\.4K new · ~\$0\.00/);
+    assert.doesNotMatch((graph.graph as unknown as Element).text(), /\*\*|example\.invalid/);
+    const child = store.detail('codex', byFlag)!;
+    child.turns = child.turns.map(turn => ({ ...turn, prompt: 'Read-only QA audit. Inspect the work and report findings with evidence. Do not modify files.\n\n> - ' + turn.prompt + '\n- Check token costs' }));
+    const completed = storyGraph(detail, [{ ...inFlight, key: byFlag, agent: 'codex', start: now, end: now + 100, session: child }], info, () => {});
+    const preview = (completed.card(completed.anchors.delegations) as unknown as Element).text();
+    assert.match(preview, /Implement the pricing regression fix\nCheck token costs/);
+    assert.doesNotMatch(preview, /Read-only QA audit|> -|- Check token costs/);
+  } finally {
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+  const events = await fetch(base + '/api/events', { headers, signal: AbortSignal.timeout(7000) });
+  const reader = events.body!.getReader();
+  try {
+    assert.match(Buffer.from((await reader.read()).value!).toString(), /event: update/);
+    put(join(baseDir, 'tasks', 'task-live.log'), 'session id: ' + liveId + '\n' + 'Working\n'.repeat(10_000));
+    assert.match(Buffer.from((await reader.read()).value!).toString(), /event: update/);
+    const updated = await snapshot();
+    assert.ok(updated.delegates.some(edge => edge.child === 'codex:' + liveId && edge.method === 'exact-id'));
+    assert.ok(!updated.delegates.some(edge => edge.child === inFlight.child));
+  } finally { await reader.cancel(); }
+});
+
+test('utility settings opt in, titles persist, and handoffs generate confined Markdown', async t => {
+  const { cwd, dirs, home, beforeRemove } = fixture(t);
+  const model = { agent: 'utility', model: 'fixture-haiku' };
+  const generated = '## Current State\nReady\n\n## Recent Sessions\nChecked\n\n## Key Decisions\nKeep tests\n\n## Next Steps\nReview\n';
+  const script = join(home, 'utility.mjs');
+  const runs = join(home, 'utility-runs.jsonl');
+  put(script, [
+    'import { appendFileSync } from "node:fs";',
+    'const [file, ...args] = process.argv.slice(2); let prompt = "";',
+    'for await (const part of process.stdin) prompt += part;',
+    'appendFileSync(file, JSON.stringify({ args, cwd: process.cwd(), prompt }) + "\\n");',
+    'console.log(prompt.startsWith("Update a project handoff") ? ' + JSON.stringify(generated) + ' :',
+    'prompt.startsWith("Read .central-proc/handoff.md") ? "Attached" : "Verify Session Naming Rules");',
+  ].join('\n'));
+  put(join(dirs.central, 'friends.json'), JSON.stringify({ utility: { cli: {
+    command: process.execPath, args: [script, runs], safeArgs: ['--safe'], modelFlag: '--model', models: [model.model],
+  } } }));
+  for (const [id, prompt] of [['manual', 'You are reviewing a draft'], ['auto', '## [QA] Implement Milestone 3B — Fix the final audit']]) {
+    jsonl(join(dirs.codex, 'sessions', '2026', '01', '02', 'rollout-' + id + '.jsonl'), [
+      { type: 'session_meta', payload: { cwd, id, model: 'gpt-6-luna', timestamp: iso() } },
+      { type: 'event_msg', payload: { type: 'user_message', message: prompt } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: 'EXCLUDED TOOL LOG' } },
+      { type: 'event_msg', payload: { type: 'agent_message', message: 'Decision: Keep the useful audit checks. ' + 'Completed. '.repeat(2000) } },
+      { type: 'token_usage_record', payload: { usage: { input_tokens: 1200, cached_input_tokens: 1000, output_tokens: 25 } } },
+    ]);
+  }
+  const store = new Store(cwd, dirs);
+  const token = process.env.CPROC_TOKEN || randomUUID();
+  const app = await startServer({ store, token, port: 0 });
+  beforeRemove.push(app.close);
+  const address = app.server.address();
+  assert.ok(address && typeof address === 'object');
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const base = 'http://127.0.0.1:' + address.port;
+  const get = async (path: string, expected = 200) => {
+    const response = await fetch(base + path, { headers });
+    assert.equal(response.status, expected);
+    return response.json();
+  };
+  const post = async (path: string, input: unknown, expected = 200, supplied = headers) => {
+    const response = await fetch(base + path, { method: 'POST', headers: supplied, body: JSON.stringify(input) });
+    const data = await response.json();
+    assert.equal(response.status, expected, data.error);
+    return data;
+  };
+  assert.equal(heuristicTitle(store.session('codex:auto')!), 'Fix the final audit');
+  assert.equal((await get('/api/settings')).titleModel, null);
+  assert.equal((await fetch(base + '/api/settings')).status, 401);
+  await post('/api/titles/generate', { keys: ['codex:auto'] }, 400);
+  await post('/api/settings', { titleModel: { ...model, args: ['--unsafe'] } }, 400);
+  await post('/api/settings', { titleModel: model }, 400, { ...headers, 'Content-Type': 'text/plain' });
+  await post('/api/settings', { titleModel: model });
+  assert.deepEqual(readSettings(dirs.central).titleModel, model);
+  await post('/api/titles/rename', { key: 'codex:unknown', title: 'Unknown' }, 400);
+  await post('/api/titles/rename', { key: 'codex:manual', title: 'Bad\nTitle' }, 400);
+  await post('/api/titles/rename', { key: 'codex:manual', title: 'Manual audit title' });
+  await post('/api/titles/generate', { keys: Array(11).fill('codex:auto') }, 400);
+  const title = await post('/api/titles/generate', { keys: ['codex:manual', 'codex:auto'] });
+  assert.equal(title.titles['codex:manual'].title, 'Manual audit title');
+  assert.equal(title.titles['codex:auto'].source, 'ai');
+  assert.equal(title.titles['codex:auto'].title, 'Verify Session Naming Rules');
+  assert.deepEqual(new TitleBook(dirs.central).all()['codex:auto'], title.titles['codex:auto']);
+  const summary = (await get('/api/snapshot')).sessions.find((row: Session) => row.id === 'auto');
+  assert.equal(summary.title, title.titles['codex:auto'].title);
+  assert.ok(summary.costUsd > 0 && summary.cacheSavedUsd > 0);
+  assert.equal((await get('/api/status')).friends.find((friend: { agent: string }) => friend.agent === 'codex').windows['5h'].costUsd, summary.costUsd * 2);
+  await post('/api/titles/generate', { keys: ['codex:manual', 'codex:auto', 'codex:auto'] });
+  const calls = () => readJsonl(runs)!;
+  assert.equal(calls().length, 1);
+  assert.deepEqual(calls()[0].args, ['--safe', '--model', model.model]);
+  assert.notEqual(calls()[0].cwd, cwd);
+  assert.ok(calls()[0].prompt.length < 600);
+  assert.doesNotMatch(calls()[0].prompt, /EXCLUDED TOOL LOG/);
+
+  const handoff = '/api/projects/handoff';
+  const handoffPath = handoff + '?' + new URLSearchParams({ cwd });
+  for (const path of [home, cwd + '/docs/..']) {
+    await get(handoff + '?' + new URLSearchParams({ cwd: path }), 400);
+    await post(handoff, { cwd: path, content: 'Rejected' }, 400);
+    await post(handoff + '/generate', { cwd: path }, 400);
+  }
+  assert.equal((await fetch(base + handoffPath, { headers: { ...headers, Origin: 'https://other.invalid' } })).status, 403);
+  const fallback = join(cwd, 'docs', 'HANDOFF.md');
+  put(fallback, 'Existing project handoff\n');
+  assert.equal((await get(handoffPath)).detectedFallback.content, 'Existing project handoff\n');
+  const team = { orchestrator: { ...model, model: 'fixture-project-model' }, reviewer: { agent: 'codex' } };
+  await post(handoff, { cwd, team: { orchestrator: { ...model, extraArgs: ['--unsafe'] } } }, 400);
+  await post(handoff, { cwd, importFallback: true });
+  assert.equal(readFileSync(fallback, 'utf8'), 'Existing project handoff\n');
+  await post(handoff, { cwd, content: 'Current handoff\n' });
+  assert.deepEqual(readdirSync(join(cwd, '.central-proc')), ['handoff.md']);
+  const saved = await post(handoff, { cwd, team });
+  assert.equal(saved.content, 'Current handoff\n');
+  assert.deepEqual(saved.savedTeam, team);
+  assert.deepEqual((await get(handoffPath)).generationModel, model);
+  const result = await post(handoff + '/generate', { cwd });
+  assert.equal(result.content, generated);
+  assert.equal(readFileSync(join(cwd, '.central-proc', 'handoff.md'), 'utf8'), generated);
+  assert.equal(calls().length, 2);
+  assert.deepEqual(calls()[1].args, ['--safe', '--model', model.model]);
+  assert.match(calls()[1].prompt, /Current handoff/);
+  assert.match(calls()[1].prompt, /Decision: Keep the useful audit checks/);
+  assert.doesNotMatch(calls()[1].prompt, /EXCLUDED TOOL LOG/);
+  assert.ok(Buffer.byteLength(calls()[1].prompt) < 10_000);
+  await post('/api/run', { ...model, cwd, prompt: 'Go', attachHandoff: true }, 202);
+  for (let attempt = 0; attempt < 100 && calls().length < 3; attempt++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(calls()[2].prompt, 'Read .central-proc/handoff.md first for current project state and next steps.\n\nGo');
+  await post('/api/settings', { titleModel: null });
+  assert.deepEqual((await get(handoffPath)).generationModel, team.orchestrator);
+});
+
+test('handoff confinement rejects traversal, unknown workspaces, links, and invalid team files', async t => {
+  const { cwd, dirs, home } = fixture(t);
+  const outside = join(home, 'other-project');
+  mkdirSync(outside);
+  const alias = join(home, 'workspace-link');
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(cwd, alias, linkType);
+  const service = new ProjectHandoffs(() => [cwd, alias], dirs.central);
+  const invalid = [outside, cwd + '/docs/..', alias, cwd + '\0'];
+  for (const value of invalid) {
+    assert.throws(() => service.read(value), /workspace|directories/);
+    assert.throws(() => service.save(value, { content: 'Forbidden' }), /workspace|directories/);
+    await assert.rejects(service.generate(value, () => [], async () => assert.fail('Must not launch a model')), /workspace|directories/);
+  }
+  const dot = join(cwd, '.central-proc');
+  symlinkSync(outside, dot, linkType);
+  assert.throws(() => service.read(cwd), /directories/);
+  assert.throws(() => service.save(cwd, { content: 'Forbidden' }), /directories/);
+  await assert.rejects(service.generate(cwd, () => [], async () => assert.fail('Must not launch a model')), /directories/);
+  assert.deepEqual(readdirSync(outside), []);
+  rmSync(dot);
+  const file = join(outside, 'handoff.md');
+  put(file, 'Outside');
+  mkdirSync(dot);
+  linkSync(file, join(dot, 'handoff.md'));
+  assert.throws(() => service.read(cwd), /without links/);
+  assert.throws(() => service.save(cwd, { content: 'Forbidden' }), /without links/);
+  assert.equal(readFileSync(file, 'utf8'), 'Outside');
+  rmSync(join(dot, 'handoff.md'));
+  put(join(dot, 'project.json'), JSON.stringify({ team: { orchestrator: { agent: 'codex', command: 'bad' } } }));
+  assert.throws(() => service.read(cwd), /valid agent/);
+  assert.ok(Buffer.byteLength(handoffDigest([], '📋'.repeat(20_000))) < 10_000);
+});
+
+test('project handoffs cannot access the global Central Proc state directory', async t => {
+  const { cwd, home, dirs } = fixture(t);
+  const service = new ProjectHandoffs(() => [home], dirs.central);
+  assert.throws(() => service.save(home, { team: { orchestrator: { agent: 'codex' } } }), /global Central Proc state/);
+  put(join(dirs.central, 'handoff.md'), 'Global state');
+  assert.throws(() => service.read(home), /global Central Proc state/);
+  assert.throws(() => service.has(home), /global Central Proc state/);
+  await assert.rejects(service.generate(home, () => [], async () => assert.fail('Must not launch a model')), /global Central Proc state/);
+  assert.deepEqual(readdirSync(dirs.central), ['handoff.md']);
+  assert.equal(readFileSync(join(dirs.central, 'handoff.md'), 'utf8'), 'Global state');
+
+  const alias = join(home, 'global-root-alias');
+  symlinkSync(cwd, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const overridden = new ProjectHandoffs(() => [cwd], join(alias, '.central-proc'));
+  assert.throws(() => overridden.save(cwd, { content: 'Forbidden' }), /global Central Proc state/);
+  assert.deepEqual(readdirSync(cwd), []);
 });
 
 test('public repository files contain no workstation paths, account IDs, or secret literals', () => {

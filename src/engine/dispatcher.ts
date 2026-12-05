@@ -1,23 +1,30 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { commands, findBinary } from '../config.ts';
+import { adapterFor, customInvocation } from '../adapters/registry.ts';
+import { findBinary } from '../config.ts';
 import { friends } from '../friends.ts';
-import type { Run, RunOptions } from '../types.ts';
+import { isAgentId, sessionKey } from '../types.ts';
+import type { Friend, Run, RunOptions, Session, TeamMember } from '../types.ts';
 import { credentialPath, parseJson, readJsonl, readTail } from '../utils/jsonl.ts';
 import { isPidAlive } from '../utils/process.ts';
-import { content, string } from '../utils/text.ts';
+import { content, requestText, sample, string, tokenFields } from '../utils/text.ts';
 import { isModelId, teamContract, teamSafeNote } from '../../web/shared.js';
 
 export function spawnCLI(binary: string, args: string[], cwd: string, group = false, teamRunId?: string): ChildProcess {
   const env = { ...process.env };
-  delete env.CPROC_TOKEN;
-  delete env.CPROC_PARENT_RUN;
+  for (const key of Object.keys(env)) {
+    const name = process.platform === 'win32' ? key.toUpperCase() : key;
+    if (name === 'CPROC_TOKEN' || name === 'CPROC_PARENT_RUN'
+      || (process.platform === 'win32' && name === 'NODEFAULTCURRENTDIRECTORYINEXEPATH')) delete env[key];
+  }
+  if (process.platform === 'win32') env.NoDefaultCurrentDirectoryInExePath = '1';
   if (teamRunId) env.CPROC_PARENT_RUN = teamRunId;
   const options = { cwd, env, windowsHide: true, detached: group && process.platform !== 'win32' };
-  if (process.platform !== 'win32' || !/\.cmd$/i.test(binary)) return spawn(binary, args, options);
+  if (process.platform !== 'win32' || !/\.(?:cmd|bat)$/i.test(binary)) return spawn(binary, args, options);
   // Batch shims forward arguments through another cmd parsing pass. Keep prompts in stdin or a file.
   const quote = (value: string) => {
     if (/["%!^&|<>\r\n\0]/.test(value)) throw new Error('This Windows shim needs plain arguments. Use the native executable for shell metacharacters.');
@@ -87,49 +94,166 @@ function invocation(options: RunOptions, id: string, extras: string[], promptFil
     ...session, ...modelArgs, ...extras];
 }
 
+const utilityPrefix = 'cproc-utility-';
+export function isUtilityWorkspace(cwd: string) {
+  return basename(cwd).startsWith(utilityPrefix) && dirname(cwd) === realpathSync(tmpdir());
+}
+
+export async function runUtility(member: TeamMember, friend: Friend, prompt: string, signal: AbortSignal) {
+  if (!friend.enabled || (friend.cli && (!friend.cli.safeArgs?.length || (member.model && !friend.cli.modelFlag)))) {
+    throw new Error('The utility friend needs Safe Args and a Model Flag to run with the selected model.');
+  }
+  const adapter = adapterFor(member.agent, friend);
+  const binary = findBinary(adapter.command);
+  if (!binary) throw new Error('The utility CLI is unavailable.');
+  signal.throwIfAborted();
+  const cwd = mkdtempSync(join(realpathSync(tmpdir()), utilityPrefix));
+  const promptFile = join(cwd, 'prompt.txt');
+  try {
+    const options = { ...member, cwd, prompt, permission: 'safe' as const };
+    const fromFile = member.agent === 'grok';
+    if (fromFile) writeFileSync(promptFile, prompt, { mode: 0o600, flag: 'wx' });
+    const launch = friend.cli ? customInvocation(friend.cli, options, [])
+      : { args: invocation(options, randomUUID(), [], promptFile), stdin: fromFile ? undefined : prompt };
+    const output = await new Promise<string>((done, reject) => {
+      const child = spawnCLI(binary, launch.args, cwd, true);
+      let stdout = '', failure: Error | undefined;
+      const stop = (error: Error) => {
+        failure ??= error;
+        terminate(child);
+      };
+      const cancel = () => stop(new Error('Utility model run cancelled.'));
+      signal.addEventListener('abort', cancel, { once: true });
+      const timer = setTimeout(() => stop(new Error('The utility model timed out.')), 90_000);
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(launch.stdin);
+      child.stderr?.resume();
+      child.stdout?.setEncoding('utf8').on('data', chunk => {
+        if (stdout.length + chunk.length > 256 * 1024) stop(new Error('The utility model returned too much output.'));
+        else stdout += chunk;
+      });
+      child.once('error', () => { failure ??= new Error('The utility CLI could not start.'); });
+      child.once('close', code => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+        if (failure || code !== 0) reject(failure ?? new Error('The utility CLI exited with code ' + code + '.'));
+        else done(stdout);
+      });
+    });
+    let final = '', streamed = '', json = false;
+    for (const line of output.split('\n')) {
+      const row = parseJson(line);
+      if (!row) continue;
+      json = true;
+      if (row.is_error || row.type === 'error') throw new Error('The utility model reported an error.');
+      if (row.type === 'item.completed' && row.item?.type === 'agent_message') final = string(row.item.text);
+      if (row.type === 'result') final = content(row.result ?? row.response ?? row.text ?? row.output) || final;
+      if (row.type === 'assistant') final = content(row.message?.content ?? row.content) || final;
+      if (row.type === 'message' && row.role === 'assistant') {
+        if (row.delta) streamed += content(row.content);
+        else final = content(row.content) || final;
+      }
+      const update = row.update ?? row.params?.update ?? row;
+      if (update.sessionUpdate === 'agent_message_chunk') streamed += content(update.content);
+    }
+    const result = (final || streamed || (json ? '' : output)).trim();
+    if (!result) throw new Error('The utility model returned no text.');
+    return result;
+  } finally {
+    if (isUtilityWorkspace(cwd)) rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
 type Active = { child: ChildProcess; stopping: boolean; finished?: Promise<Run> };
+const runId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+const resumeId = (value: string) => value.length <= 1024 && !/^[\s-]|[\x00-\x1f\x7f]/.test(value);
+
+function contextPrompt(session: Session, prompt: string) {
+  const excerpt = (text: string | undefined, limit: number) => {
+    const line = text?.replace(/\s+/g, ' ').trim() || 'Unavailable';
+    return line.length > limit ? line.slice(0, limit - 1).trimEnd() + '…' : line;
+  };
+  return 'Previous session context. Opening goal: ' + excerpt(requestText(session.turns.find(turn => turn.prompt)?.prompt ?? ''), 550)
+    + '. Latest response: ' + excerpt(session.turns.findLast(turn => turn.response)?.response, 820)
+    + '. New request: ' + prompt;
+}
+
 export class Dispatcher {
   readonly dir: string;
   private active = new Map<string, Active>();
+  private session?: (agent: string, id: string) => Session | undefined;
 
-  constructor(dir: string) { this.dir = dir; }
+  constructor(dir: string, session?: (agent: string, id: string) => Session | undefined) {
+    this.dir = dir;
+    this.session = session;
+  }
 
   logs(id: string) {
-    if (!/^[\da-f-]{36}$/i.test(id)) return;
+    if (!runId.test(id)) return;
     return readTail(join(this.dir, 'run-logs', id + '.log'), 64 * 1024, this.dir, true);
   }
 
   start(options: RunOptions, output?: (chunk: string, stderr: boolean) => void) {
     const team = options.team;
     const orchestrates = team && options.target === 'orchestrate';
-    const permission = options.permission ?? 'safe';
+    const inherited = process.env.CPROC_PARENT_RUN;
+    const qa = options.target === 'reviewer' || (options.role === 'reviewer' && !options.parent && !!inherited && runId.test(inherited));
+    const permission = qa ? 'safe' : options.permission ?? 'safe';
     if (orchestrates && permission === 'safe') throw new Error(teamSafeNote);
     const cwd = realpathSync(options.cwd);
     if (!statSync(cwd).isDirectory() || credentialPath(cwd)) throw new Error('Workspace must be an accessible directory.');
+    if (!isAgentId(options.agent)) throw new Error('Invalid friend ID.');
     const friend = friends(this.dir, cwd)[options.agent];
+    if (!friend) throw new Error('Unknown friend. Add it in Friends & Setup or global friends.json.');
     if (!friend.enabled) throw new Error('This friend is disabled.');
-    const binary = findBinary(commands[options.agent]);
-    if (!binary) throw new Error(commands[options.agent] + ' was not found on PATH or in standard install directories.');
+    if (permission === 'safe' && friend.cli && !friend.cli.safeArgs?.length) {
+      throw new Error('This custom friend has no Safe Args. Configure read-only arguments in Friends & Setup to use Safe or Direct QA.');
+    }
+    options = { ...options, permission };
+    const adapter = adapterFor(options.agent, friend);
+    const binary = findBinary(adapter.command);
+    if (!binary) throw new Error(adapter.command + ' was not found on PATH or in standard install directories.');
     const model = options.model || friend.defaultModel;
-    if (options.resume?.startsWith('-') || model?.trimStart().startsWith('-') || (options.team && model && !isModelId(model))) {
+    if ((options.resume && !resumeId(options.resume)) || model?.trimStart().startsWith('-') || (options.team && model && !isModelId(model))) {
       throw new Error('Invalid model or session ID.');
     }
-    const inherited = process.env.CPROC_PARENT_RUN;
-    const parentRunId = !options.parent && inherited && /^[\da-f-]{36}$/i.test(inherited) ? inherited : undefined;
-    if (options.role === 'reviewer' && (options.target === 'reviewer' || parentRunId)) options = { ...options, permission: 'safe',
+    const originalPrompt = options.prompt;
+    const selected = options.resume ? this.session?.(options.agent, options.resume) : undefined;
+    if (selected && (!selected.cwd || realpathSync(selected.cwd) !== cwd)) throw new Error('Continued sessions must match the workspace and friend.');
+    const continuation = options.resume
+      ? adapter.supportsResume && (!friend.cli || selected?.nativeSessionId) ? 'native' : 'context'
+      : undefined;
+    let continuedFrom: string | undefined;
+    if (continuation === 'context') {
+      if (!selected) throw new Error('Choose a recorded session to continue with context.');
+      continuedFrom = sessionKey(selected);
+      options = { ...options, resume: undefined, parent: undefined, prompt: contextPrompt(selected, options.prompt) };
+    }
+    const publicResume = options.resume;
+    if (selected?.nativeSessionId && options.resume) {
+      if (!resumeId(selected.nativeSessionId)) throw new Error('Invalid native session ID.');
+      options = { ...options, resume: selected.nativeSessionId };
+    }
+    const parentRunId = !continuedFrom && !options.parent && inherited && runId.test(inherited) ? inherited : undefined;
+    if (qa) options = { ...options,
       prompt: 'Read-only QA audit. Inspect the work and report findings with evidence. Do not modify files.\n\n' + options.prompt };
     if (orchestrates) options = { ...options, prompt: teamContract(team, permission) + '\n\n' + options.prompt };
+    if (options.attachHandoff) options = { ...options,
+      prompt: 'Read .central-proc/handoff.md first for current project state and next steps.\n\n' + options.prompt };
     options = { ...options, model, role: options.role || friend.role };
     const id = randomUUID();
+    const recorded = !!friend.cli || continuation === 'context';
     const record: Run = {
       id, agent: options.agent, cwd, model: options.model, role: options.role, startedAt: Date.now(), updatedAt: Date.now(),
       phase: 'running', parentSessionId: options.parent,
-      parentRunId,
-      target: options.target, team,
-      childSessionId: options.resume || (['claude', 'grok'].includes(options.agent) ? id : undefined),
+      parentRunId, continuedFrom,
+      target: options.target, team, continuation, recorded: recorded || undefined,
+      childSessionId: publicResume || (recorded || ['claude', 'grok'].includes(options.agent) ? id : undefined),
+      nativeSessionId: friend.cli ? options.resume : undefined,
     };
     const logDir = join(this.dir, 'run-logs');
     const taskFile = join(logDir, id + '.log');
+    const responseFile = join(logDir, id + '.response');
     const promptFile = join(this.dir, 'prompt-' + id + '.txt');
     const runsFile = join(this.dir, 'runs.jsonl');
     const out = options.out ? resolve(cwd, options.out) : undefined;
@@ -143,15 +267,21 @@ export class Dispatcher {
     }
     const persist = () => appendFileSync(runsFile, JSON.stringify(record) + '\n', { mode: 0o600 });
     mkdirSync(logDir, { recursive: true, mode: 0o700 });
-    writeFileSync(taskFile, '', { mode: 0o600, flag: 'wx' });
     const fromFile = options.agent === 'grok';
-    if (fromFile) writeFileSync(promptFile, options.prompt, { mode: 0o600, flag: 'wx' });
+    const launch = friend.cli ? customInvocation(friend.cli, options, friend.extraArgs)
+      : { args: invocation(options, id, friend.extraArgs, promptFile), stdin: fromFile ? undefined : options.prompt };
     const cleanup = () => {
       if (fromFile) try { unlinkSync(promptFile); } catch { /* The prompt file is temporary. */ }
     };
     let child: ChildProcess;
     try {
-      child = spawnCLI(binary, invocation(options, id, friend.extraArgs, promptFile), cwd, true, orchestrates ? id : undefined);
+      writeFileSync(taskFile, '', { mode: 0o600, flag: 'wx' });
+      if (recorded) {
+        writeFileSync(join(logDir, id + '.prompt'), originalPrompt, { mode: 0o600, flag: 'wx' });
+        writeFileSync(responseFile, '', { mode: 0o600, flag: 'wx' });
+      }
+      if (fromFile) writeFileSync(promptFile, options.prompt, { mode: 0o600, flag: 'wx' });
+      child = spawnCLI(binary, launch.args, cwd, true, orchestrates ? id : undefined);
       record.pid = child.pid;
       persist();
     } catch (error) {
@@ -164,19 +294,25 @@ export class Dispatcher {
     }
     const active: Active = { child, stopping: false };
     this.active.set(id, active);
-    let pending = '', final = '', streamed = '', raw = '', failure = false, logged = 0;
+    let pending = '', final = '', streamed = '', raw = '', failure = false, logged = 0, responseBytes = 0;
     const capture = (line: string) => {
       const row = parseJson(line);
       if (!row) return;
-      const sessionId = string(row.thread_id ?? row.session_id ?? row.conversation_id ?? row.sessionId ?? row.conversationId);
-      if (sessionId && ['thread.started', 'session.started', 'session_start', 'init', 'system', 'result'].includes(row.type)
-        && record.childSessionId !== sessionId) {
-        record.childSessionId = sessionId;
+      const sessionId = string(row.thread_id ?? row.session_id ?? row.conversation_id ?? row.sessionId ?? row.conversationId
+        ?? (friend.cli && row.type === 'session' ? row.id : undefined));
+      const sessionField = friend.cli ? 'nativeSessionId' : 'childSessionId';
+      if (sessionId && resumeId(sessionId) && ['thread.started', 'session.started', 'session_start', 'session', 'init', 'system', 'result'].includes(row.type)
+        && record[sessionField] !== sessionId) {
+        record[sessionField] = sessionId;
         record.updatedAt = Date.now();
         persist();
       }
       if (row.type === 'item.completed' && row.item?.type === 'agent_message') final = string(row.item.text) || final;
       if (row.type === 'result') final = content(row.result ?? row.response ?? row.text ?? row.output) || final;
+      if (friend.cli && (row.type === 'result' || row.type === 'turn.completed') && row.usage && typeof row.usage === 'object') {
+        const usage = sample(row.usage, Date.now(), row.type === 'turn.completed' || 'cached_input_tokens' in row.usage);
+        if (tokenFields.some(field => usage[field])) record.usage = usage;
+      }
       const update = row.update ?? row.params?.update ?? row;
       if (update.sessionUpdate === 'agent_message_chunk') streamed += content(update.content);
       if (row.type === 'message' && row.role === 'assistant') {
@@ -193,6 +329,10 @@ export class Dispatcher {
         }
         output?.(chunk, stderr);
         if (stderr) return;
+        if (recorded && responseBytes < 8 * 1024 * 1024) {
+          appendFileSync(responseFile, chunk);
+          responseBytes += Buffer.byteLength(chunk);
+        }
         raw = (raw + chunk).slice(-1024 * 1024);
         pending += chunk;
         const lines = pending.split('\n');
@@ -208,7 +348,7 @@ export class Dispatcher {
     child.stdout?.setEncoding('utf8').on('data', chunk => write(chunk, false));
     child.stderr?.setEncoding('utf8').on('data', chunk => write(chunk, true));
     child.stdin?.on('error', () => {});
-    child.stdin?.end(fromFile ? undefined : options.prompt);
+    child.stdin?.end(launch.stdin);
     child.on('error', error => { failure = true; write(error.message + '\n', true); });
     const finished = new Promise<Run>((done, reject) => child.once('close', code => {
       this.active.delete(id);
@@ -218,6 +358,7 @@ export class Dispatcher {
       record.updatedAt = Date.now();
       try {
         if (pending) capture(pending);
+        if (recorded && (final || streamed)) writeFileSync(responseFile, (final || streamed).slice(-1024 * 1024));
         if (out && !active.stopping) writeFileSync(out, final || streamed || raw, { mode: 0o600 });
         persist();
         done({ ...record });
@@ -252,7 +393,15 @@ export class Dispatcher {
 export function readRuns(dir: string) {
   const rows = readJsonl(join(dir, 'runs.jsonl'), dir) ?? [];
   const runs = new Map<string, Run>();
-  for (const row of rows) if (typeof row.id === 'string' && row.agent && row.phase) runs.set(row.id, row as Run);
+  for (const row of rows) if (typeof row.id === 'string' && runId.test(row.id) && isAgentId(row.agent) && row.phase) {
+    const run = row as Run;
+    if (run.continuation === 'context') {
+      run.continuedFrom ??= run.parentSessionId;
+      delete run.parentSessionId;
+      delete run.parentRunId;
+    }
+    runs.set(row.id, run);
+  }
   return [...runs.values()].reverse().map(run => run.phase === 'running' && !isPidAlive(run.pid)
     ? { ...run, phase: 'stopped' as const } : run);
 }

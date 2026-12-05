@@ -6,6 +6,22 @@ export function isModelId(value) {
   return typeof value === 'string' && /^[a-z0-9][a-z0-9._:/+@-]{0,127}$/i.test(value);
 }
 
+export function requestText(text = '') {
+  for (;;) {
+    const clean = text.replace(/^Read \.central-proc\/handoff\.md first for current project state and next steps\.\r?\n\r?\n/, '')
+      .replace(/^Read-only QA audit\. Inspect the work and report findings with evidence\. Do not modify files\.\r?\n\r?\n/, '')
+      .replace(/^Team Lineup Contract\r?\nOrchestrator: [\s\S]*?\r?\n\r?\n/, '')
+      .replace(/^Previous session context\. Opening goal: [\s\S]*?\. New request: /, '');
+    if (text === clean) return text;
+    text = clean;
+  }
+}
+
+export function plainPreview(text = '') {
+  return text.replace(/!?\[([^\]]+)\]\([^\r\n]*?\)/g, '$1')
+    .replace(/(^|\n)\s{0,3}#{1,6}\s*/g, '$1').replace(/[*`]/g, '').trim();
+}
+
 /** @param {string} id @param {string} [label] */
 export function modelPrice(id, label = '') {
   const name = (id + ' ' + label).toLowerCase().replace(/[^a-z0-9]+/g, ' ');
@@ -14,7 +30,7 @@ export function modelPrice(id, label = '') {
     : /\b(?:terra|carbon|sonnet|flash|mini|fast|neon low)\b/.test(name) ? 2
     : /\b(?:sol|opus|neon|orchestrator|grok 4)\b/.test(name) ? 3
     : /\b(?:gpt|gemini|claude|grok|frontier|pro)\b/.test(name) ? 3 : 2;
-  const priceTier = Math.min(4, baseTier + Number(/\b(?:xhigh|max|ultra)\b/.test(name)));
+  const priceTier = /** @type {import('../src/types.ts').PriceTier} */ (Math.min(4, baseTier + Number(/\b(?:xhigh|max|ultra)\b/.test(name))));
   const priceLabel = /** @type {import('../src/types.ts').Model['priceLabel']} */ ('$'.repeat(priceTier));
   return { priceTier, priceLabel };
 }

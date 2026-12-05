@@ -6,14 +6,6 @@
   "files": ["bin", "src", "web"],
   "license": "MIT",
   "author": "Berk Kalelioğlu",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/berkkl/central-proc.git"
-  },
-  "homepage": "https://github.com/berkkl/central-proc#readme",
-  "bugs": {
-    "url": "https://github.com/berkkl/central-proc/issues"
-  },
   "engines": {
     "node": ">=22.6.0"
   },

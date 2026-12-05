@@ -1,5 +1,9 @@
-export const agents = ['antigravity', 'codex', 'claude', 'grok'] as const;
-export type Agent = typeof agents[number];
+export const builtinAgents = ['antigravity', 'codex', 'claude', 'grok'] as const;
+export type BuiltinAgent = typeof builtinAgents[number];
+export type Agent = string;
+export const isAgentId = (id: unknown): id is Agent => typeof id === 'string'
+  && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(id) && id !== 'constructor' && id !== 'prototype';
+export const isBuiltinAgent = (id: Agent): id is BuiltinAgent => builtinAgents.some(agent => agent === id);
 export type Permission = 'safe' | 'auto' | 'yolo';
 export type Phase = 'running' | 'done' | 'failed' | 'stopped';
 export type PriceTier = 1 | 2 | 3 | 4;
@@ -16,6 +20,21 @@ export type RunTarget = 'orchestrate' | WorkerRole;
 export interface TeamMember { agent: Agent; model?: string }
 export type Team = { orchestrator: TeamMember } & Partial<Record<WorkerRole, TeamMember>>;
 
+export interface CustomCliConfig {
+  command: string;
+  args?: string[];
+  promptMode?: 'stdin' | 'arg' | 'flag';
+  promptFlag?: string;
+  modelFlag?: string;
+  cwdFlag?: string;
+  resumeFlag?: string;
+  safeArgs?: string[];
+  autoArgs?: string[];
+  yoloArgs?: string[];
+  models?: string[];
+  sessionsDir?: string;
+}
+
 export interface Friend {
   displayName: string;
   role: string;
@@ -25,6 +44,15 @@ export interface Friend {
   enabled: boolean;
   isOrchestrator: boolean;
   quotaCommand?: string[];
+  cli?: CustomCliConfig;
+  pricing?: Record<string, PriceRates>;
+}
+
+export interface PriceRates {
+  inputPerM: number;
+  cacheReadPerM: number;
+  cacheWritePerM: number;
+  outputPerM: number;
 }
 
 export interface Tokens {
@@ -80,6 +108,8 @@ export interface Session {
   quotaAt?: number;
   reportedTotal?: number;
   observedModels?: string[];
+  nativeSessionId?: string;
+  continuedFrom?: string;
 }
 export interface Delegation {
   parent: string;
@@ -87,7 +117,8 @@ export interface Delegation {
   turnId: string;
   at: number;
   group: string;
-  method: 'dispatched' | 'exact-id' | 'prompt-match';
+  method: 'dispatched' | 'exact-id' | 'prompt-match' | 'in-flight';
+  live?: { agent: Agent; cwd?: string; toolId: string };
 }
 export interface Run {
   id: string;
@@ -99,7 +130,12 @@ export interface Run {
   parentSessionId?: string;
   parentRunId?: string;
   childSessionId?: string;
+  nativeSessionId?: string;
+  recorded?: boolean;
+  continuation?: 'native' | 'context';
+  continuedFrom?: string;
   model?: string;
+  usage?: Sample;
   role?: string;
   pid?: number;
   exitCode?: number;
@@ -118,5 +154,6 @@ export interface RunOptions {
   permission?: Permission;
   target?: RunTarget;
   team?: Team;
+  attachHandoff?: boolean;
 }
 export const sessionKey = (session: Pick<Session, 'agent' | 'id'>) => session.agent + ':' + session.id;

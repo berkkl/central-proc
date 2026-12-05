@@ -1,7 +1,7 @@
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Quota, Session, Tool } from '../types.ts';
-import { credentialPath, entries, parseJson, readJsonl, readTail, SessionCache, within } from '../utils/jsonl.ts';
+import { credentialPath, entries, parseJson, readHead, readJsonl, readTail, SessionCache, within } from '../utils/jsonl.ts';
 import { addTurn, commandText, describe, sample, string, time, unwrap } from '../utils/text.ts';
 
 const cache = new SessionCache<Session>();
@@ -9,7 +9,7 @@ const taskName = /^task-[\w-]+\.log$/i;
 const taskReference = /\btask[_\s]*id(?:["']?\s*[:=]\s*["']?|\s+["'])([\w-]+(?:\/task-\d+)?)/i;
 const taskPart = (id?: string) => id?.split('/').at(-1)?.replace(/^task-/i, '');
 
-export function taskLog(root: string, proposed: string, sessionId?: string) {
+export function taskLog(root: string, proposed: string, sessionId?: string, head = false) {
   let file: string;
   try { file = /^file:/i.test(proposed) ? fileURLToPath(proposed) : proposed; } catch { return; }
   if (!file || credentialPath(file) || /(?:^|[\\/])\.\.(?=[\\/]|$)/.test(file)) return;
@@ -23,7 +23,7 @@ export function taskLog(root: string, proposed: string, sessionId?: string) {
       || parts.length === 6 && parts[3] === 'logs' && parts[4] === 'tasks');
   if (!shared && !nested) return;
   // Validate against the exact lexical location, including junctions inside the agent root.
-  return readTail(file, 64 * 1024, root, true);
+  return (head ? readHead : readTail)(file, 64 * 1024, root, true);
 }
 
 function taskFields(tool: Tool, row: Record<string, any>, body: string, at: number) {
@@ -40,6 +40,8 @@ function taskFields(tool: Tool, row: Record<string, any>, body: string, at: numb
     ?? message.match(/^Completed At:\s*(\S+)/im)?.[1]);
   if (finished) tool.finishedAt = finished;
   else if (/\btask id\s+["']?[\w/-]+["']?\s+finished with result:/i.test(message)) tool.finishedAt = at;
+  else if (!tool.taskId && !tool.taskLogPath && !/running|pending|in.progress/i.test(string(row.status))
+    && (tool.output || /completed|failed|cancelled/i.test(string(row.status)))) tool.finishedAt ??= at;
 }
 
 export function antigravity(root: string): Session[] {
@@ -76,7 +78,7 @@ export function antigravity(root: string): Session[] {
           pending = [];
           for (const [index, call] of (Array.isArray(row.tool_calls) ? row.tool_calls : []).entries()) {
             if (!call || typeof call !== 'object') continue;
-            const input = call.args ?? call.arguments ?? call.input;
+            const input = call.args ?? call.arguments ?? call.input ?? call.function?.arguments;
             const args = typeof input === 'string' ? parseJson(input) ?? {} : input;
             const work = string(args?.Cwd ?? args?.cwd ?? args?.WorkingDirectory ?? args?.workdir);
             if (!session.cwd && isAbsolute(work)) session.cwd = work;

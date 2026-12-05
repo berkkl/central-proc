@@ -1,4 +1,4 @@
-import { roleLabels } from './shared.js';
+import { plainPreview, requestText, roleLabels } from './shared.js';
 
 const namespace = 'http://www.w3.org/2000/svg';
 const cardWidth = 204, cardHeight = 104, margin = 18, lane = cardWidth + 30;
@@ -14,7 +14,6 @@ const svg = (tag, fields = {}, text) => {
 };
 const duration = ms => ms >= 3_600_000 ? Math.floor(ms / 3_600_000) + 'h ' + Math.floor(ms / 60_000) % 60 + 'm'
   : ms >= 60_000 ? Math.floor(ms / 60_000) + 'm' : Math.max(0, Math.floor(ms / 1000)) + 's';
-const requestText = text => text?.replace(/^Team Lineup Contract\r?\nOrchestrator: [\s\S]*?\r?\n\r?\n/, '');
 
 export function byTurn(branches) {
   const result = new Map();
@@ -50,7 +49,7 @@ export function storyLine(session, branches, orchestrated, friendName) {
       return { cached: cached + cacheRead, input: input + cacheRead + cacheWrite + uncached };
     }, { cached: 0, input: 0 });
   return [
-    opening ? 'Started with “' + short(opening, 112) + '”' : 'Session started',
+    opening ? 'Started with “' + short(plainPreview(opening), 112) + '”' : 'Session started',
     turns + (orchestrated ? ' Orchestrator' : ' ' + friendName(session.agent)) + (turns === 1 ? ' turn' : ' turns'),
     [workers + (parallel ? ' (' + parallel + (parallel === 1 ? ' parallel group)' : ' parallel groups)') : ''),
       duration(total - session.startedAt) + ' total', tokens.input ? Math.round(tokens.cached / tokens.input * 100) + '% cache hit' : ''].filter(Boolean).join(' · '),
@@ -73,7 +72,8 @@ function pill(box, x, y, label, kind = '') {
 }
 
 function card(layer, item, onSelect) {
-  const { x, y, id, color, label, lines, model, tokens, kind } = item;
+  const { x, y, id, color, label, model, tokens, kind } = item;
+  const lines = item.lines.map(line => plainPreview(line || ''));
   const box = svg('g', { transform: 'translate(' + (x - cardWidth / 2) + ' ' + y + ')', class: 'graph-node ' + kind,
     tabindex: 0, role: 'button', 'aria-label': [label, ...lines].filter(Boolean).join('. '), 'aria-pressed': 'false', 'data-node': id });
   box.append(svg('title', {}, [label, ...lines, model && (model.label + ' · ' + model.priceLabel)].filter(Boolean).join('\n')),
@@ -124,7 +124,7 @@ export function storyGraph(session, branches, info, onSelect) {
   const mainColor = parent.color;
   const spine = (y1, y2) => connection(edges, x, y1, x, y2, mainColor);
   add({ x, y: margin, id: 'start', color: mainColor, kind: 'start', label: 'Start · User request',
-    lines: [requestText(start?.prompt) || 'No opening request recorded'], turnId: start?.id, tab: 'prompt' });
+    lines: [requestText(start?.prompt) || 'No opening request recorded'], tokens: info.cost(session, false), turnId: start?.id, tab: 'prompt' });
   let y = margin + cardHeight, latest = 'start', firstBranch;
   for (const [index, turn] of session.turns.entries()) {
     const rootId = 'turn-' + index;
@@ -134,7 +134,7 @@ export function storyGraph(session, branches, info, onSelect) {
     y += 35;
     add({ x, y, id: rootId, color: mainColor, kind: 'turn-node', label: 'Turn ' + (index + 1) + ' · ' + short(parent.name, 23),
       lines: [requestText(turn.prompt), turn.response || turn.thinking || (groups ? 'Delegated work' : '')],
-      model: agent.model, tokens: info.tokens(turn.samples), turnId: turn.id, tab: turn.prompt ? 'prompt' : 'response' });
+      model: agent.model, tokens: info.cost(turn, true), turnId: turn.id, tab: turn.prompt ? 'prompt' : 'response' });
     latest = rootId;
     y += cardHeight;
     if (!groups?.size) continue;
@@ -152,12 +152,14 @@ export function storyGraph(session, branches, info, onSelect) {
         connection(edges, childX, bottom, x, bottom + 29, worker.color, !!branch.active);
         pill(labels, childX - 97, top - 39, text, 'edge');
         pill(labels, childX - 97, top - 19, branch.method, 'edge');
+        const prompt = requestText(child?.turns.find(turn => turn.prompt)?.prompt).replace(/^(?:[ \t]*[>-][ \t]+)+/gm, '');
         add({ x: childX, y: top, id, color: worker.color, kind: 'worker-node',
-          label: short(worker.name, 16) + (branch.active ? ' · Live' : ''),
-          lines: [child?.turns.find(turn => turn.prompt)?.prompt || 'Waiting for worker transcript',
+          label: short(worker.name, branch.active ? 13 : 23) + (branch.active ? ' · Running…' : ''),
+          lines: [prompt || 'Waiting for worker transcript',
             child?.turns.findLast(turn => turn.response)?.response],
-          model: worker.model, tokens: child ? info.tokens(child.turns.flatMap(turn => turn.samples)) : '',
-          key: branch.key, run: branch.run?.id, worker: true, tab: child ? 'prompt' : 'tools' });
+          model: worker.model, tokens: child ? info.cost(child, false) : '',
+          key: branch.key, run: branch.run?.id, worker: true, tab: child ? 'prompt' : 'tools',
+          turnId: branch.live ? branch.turnId : undefined, toolId: branch.live?.toolId });
       });
       y = bottom + 29;
     }

@@ -18,10 +18,17 @@ const roleStatus = { orchestrator: 'Brewing', coder: 'Coding', reviewer: 'Auditi
 const defaultAgents = { orchestrator: 'antigravity', coder: 'codex', reviewer: 'claude', scout: '' };
 const roles = ['orchestrator', ...workerRoles];
 const slotNames = { ...roleLabels, reviewer: 'QA / Babysitter' };
-let preferences;
-try { preferences = JSON.parse(localStorage.getItem('cproc.lineup')) ?? {}; } catch { preferences = {}; }
-if (typeof preferences !== 'object' || Array.isArray(preferences)) preferences = {};
+const lineupKey = cwd => cwd ? 'cproc.lineup:' + cwd : 'cproc.lineup';
+function readLineup(cwd) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(lineupKey(cwd)));
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) return saved;
+  } catch { /* Use the default lineup when storage is unavailable. */ }
+}
+const defaultLineup = readLineup() ?? {};
+let preferences = { ...defaultLineup };
 const amount = Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+const usd = (value, digits = 2) => '~$' + (value ?? 0).toFixed(digits);
 const pct = value => value == null ? '—' : Math.round(value) + '%';
 const hit = value => pct(value == null ? null : value * 100);
 const basename = path => path?.split(/[\\/]/).filter(Boolean).at(-1) || path;
@@ -36,9 +43,10 @@ const clip = (text, max = 175) => text?.length > max ? text.slice(0, max).trimEn
 const state = { snapshot: null, selected: '', details: new Map(), inspect: null, tab: 'prompt', run: null,
   log: null, token: '', viewId: 0, detailView: '', pendingView: '', detailRequests: new Map(),
   refreshing: false, needsRefresh: false, stream: null, sending: false,
-  view: '', zoom: null, graph: null, graphNode: '', timelineAnchors: {}, permission: 'auto' };
+  view: '', zoom: null, graph: null, graphNode: '', timelineAnchors: {}, permission: 'auto',
+  expanded: new Set(), titleKeys: [], titleBusy: false, projects: new Map(), projectCwd: '', renameKey: '' };
 const friendOf = agent => state.snapshot?.friends.find(friend => friend.agent === agent);
-const name = agent => friendOf(agent)?.displayName || names[agent];
+const name = agent => friendOf(agent)?.displayName || names[agent] || agent;
 const modelOf = (agent, id) => id ? friendOf(agent)?.models.find(model => model.id === id)
   ?? { id, label: id, ...modelPrice(id) } : null;
 const runKey = run => run.childSessionId ? run.agent + ':' + run.childSessionId : '';
@@ -138,7 +146,7 @@ function focusFriend(agent) {
 
 function friendPhase(friend) {
   return !friend.enabled ? 'Disabled' : !friend.installed && !friend.active ? 'Missing'
-    : friend.active ? roleStatus[friend.role] || activeLabels[friend.agent] : 'Sipping';
+    : friend.active ? (Object.hasOwn(roleStatus, friend.role) ? roleStatus[friend.role] : activeLabels[friend.agent] || 'Working') : 'Sipping';
 }
 
 function tightestQuota(friend) {
@@ -182,7 +190,7 @@ function renderFriends() {
   const runs = allRuns();
   const arcs = handoffs(runs);
   const focused = $('agent-filter').value || state.snapshot.sessions.find(item => item.key === state.selected)?.agent;
-  const friends = state.snapshot.friends.map(friend => {
+  const friends = state.snapshot.friends.filter(friend => friend.enabled).map(friend => {
     const run = state.snapshot.activeRuns.find(run => run.agent === friend.agent);
     const role = run?.role || roles.find(role => slots[role].agent.value === friend.agent) || friend.role;
     return { ...friend, role, planning: role === 'orchestrator' && !arcs.some(arc => arc.from === friend.agent) };
@@ -199,7 +207,7 @@ function renderFriends() {
     const title = node('div', null, 'friend-name');
     const filter = button(friend.displayName, () => focusFriend(friend.agent));
     filter.setAttribute('aria-pressed', $('agent-filter').value === friend.agent);
-    title.append(filter, node('small', roleLabels[friend.role] || friend.role, 'role-badge'));
+    title.append(filter, node('small', Object.hasOwn(roleLabels, friend.role) ? roleLabels[friend.role] : friend.role, 'role-badge'));
     heading.append(portrait(friend.agent, friend.color), title);
     const model = modelOf(friend.agent, friend.model);
     const readout = node('div', null, 'friend-model');
@@ -241,7 +249,7 @@ function renderFriends() {
     card.append(heading, readout, meters);
     return card;
   });
-  $('friends').replaceChildren(...cards);
+  $('friends').replaceChildren(...(cards.length ? cards : [button('Set up a friend', openSetup, 'secondary')]));
   const usable = state.snapshot.recommendedNext.filter(friend => friend.remaining != null).slice(0, 4);
   $('headroom').textContent = usable.length ? 'Headroom · ' + usable.map(item =>
     name(item.agent) + ' ' + pct(item.remaining) + ' ' + item.window + (item.idle ? '' : ' (busy)')).join('  ·  ')
@@ -258,40 +266,102 @@ function renderSessions() {
   const project = $('project-filter').value, agent = $('agent-filter').value;
   const term = $('search').value.trim().toLowerCase();
   const only = $('orchestrated-only').checked;
-  const filtered = project || agent || term;
-  const children = new Set(delegates.map(edge => edge.child));
-  const waiting = delegates.reduce((map, edge) => {
-    const counts = map.get(edge.parent) ?? {};
-    const agent = edge.child.split(':')[0];
-    counts[agent] = (counts[agent] ?? 0) + 1;
-    map.set(edge.parent, counts);
+  const parents = new Map(delegates.filter(edge => !edge.live).map(edge => [edge.child, edge.parent]));
+  const workers = delegates.reduce((map, edge) => {
+    const list = map.get(edge.parent) ?? [];
+    list.push(edge);
+    map.set(edge.parent, list);
     return map;
   }, new Map());
-  const shown = sessions.filter(session => (!project || project === session.cwd) && (!agent || agent === session.agent)
+  const matches = sessions.filter(session => (!project || project === session.cwd) && (!agent || agent === session.agent)
     && (!term || [session.title, session.id, session.cwd, name(session.agent)].some(value => value?.toLowerCase().includes(term)))
     && (agent === 'grok' || term || session.agent !== 'grok' || session.turnCount > 0)
-    && (!only || waiting.has(session.key)) && (filtered || !children.has(session.key)));
-  $('session-count').textContent = String(shown.length);
+    && (!only || workers.has(session.key) || parents.has(session.key)));
+  const matched = new Set(matches.map(session => session.key));
+  const roots = matches.filter(session => !matched.has(parents.get(session.key)));
+  const filtered = !!(project || agent || term);
   if (!state.selected) {
     const previous = sessionStorage.getItem('cproc.session');
-    const selected = sessions.find(session => session.key === previous) ?? shown[0];
+    const selected = sessions.find(session => session.key === previous) ?? roots[0];
     if (selected) setSession(selected.key);
   }
-  $('sessions').replaceChildren(...(shown.length ? shown.map(session => {
+  const visible = [];
+  const rowFor = (session, nested = false) => {
+    visible.push(session);
+    const group = node('div', null, 'session-group');
+    const row = node('div', null, 'session-row');
     const entry = button('', () => { setSession(session.key); renderSessions(); }, 'session');
     entry.setAttribute('aria-current', state.selected === session.key);
-    entry.append(node('span', session.title, 'session-title'),
-      node('span', (session.active ? '● ' : '') + name(session.agent) + (session.cwd ? ' · ' + basename(session.cwd) : ''), 'session-meta'));
-    if (waiting.has(session.key)) {
-      const chips = node('span', null, 'chips');
-      for (const [agent, count] of Object.entries(waiting.get(session.key))) chips.append(node('span', count + ' ' + name(agent), 'chip'));
-      entry.append(chips);
+    const meta = node('span', null, 'session-row-meta');
+    meta.append(node('span', (session.active ? '● ' : '') + name(session.agent) + (session.cwd ? ' · ' + basename(session.cwd) : ''), 'session-meta'));
+    if (parents.has(session.key)) meta.append(node('span', roleLabels[session.role] || { qa: 'QA', review: 'QA' }[session.role] || session.role || 'Worker', 'chip'));
+    meta.append(node('span', usd(session.costUsd), 'chip cost-chip'));
+    entry.append(node('span', (nested ? '↳ ' : '') + session.title, 'session-title'), meta);
+    row.append(entry);
+    const badge = parentBadge(session.key);
+    if (badge) row.append(badge);
+    const edges = workers.get(session.key) ?? [];
+    const children = edges.filter(edge => edge.live || matched.has(edge.child));
+    const open = state.expanded.has(session.key) || (filtered && !state.expanded.has('closed/' + session.key));
+    if (children.length) {
+      const toggle = button((open ? '▾ ' : '▸ ') + children.length + (children.length === 1 ? ' worker' : ' workers'), () => {
+        if (open) { state.expanded.delete(session.key); state.expanded.add('closed/' + session.key); }
+        else { state.expanded.add(session.key); state.expanded.delete('closed/' + session.key); }
+        renderSessions();
+      }, 'worker-toggle');
+      toggle.setAttribute('aria-expanded', open);
+      row.append(toggle);
     }
-    return entry;
-  }) : [node('p', 'No sessions match these filters.', 'empty')]));
+    group.append(row);
+    if (open && children.length) {
+      const list = node('div', null, 'session-children');
+      for (const edge of children) {
+        if (edge.live) list.append(button('↳ ' + name(edge.live.agent) + ' · Running…', () => {
+          setSession(session.key);
+          inspect(session.key, edge.turnId, 'tools', null, false, edge.live.toolId);
+          renderSessions();
+        }, 'worker-toggle'));
+        else list.append(rowFor(sessionSummary(edge.child), true));
+      }
+      group.append(list);
+    }
+    return group;
+  };
+  $('sessions').replaceChildren(...(roots.length ? roots.map(session => rowFor(session)) : [node('p', 'No sessions match these filters.', 'empty')]));
+  $('session-count').textContent = String(visible.length);
+  state.titleKeys = [...roots, ...visible.filter(session => parents.has(session.key))]
+    .filter((session, index, list) => !session.titleSource && list.indexOf(session) === index).slice(0, 10).map(session => session.key);
+  renderSessionHeading();
   renderFriends();
+  syncProject();
   composerState();
+  renderHandoff();
   void loadDetail();
+}
+
+function parentBadge(key, continuedFrom) {
+  const edge = state.snapshot?.delegates.find(item => item.child === key && !item.live);
+  const parent = sessionSummary(edge?.parent ?? continuedFrom);
+  return parent && button((edge ? 'Child of ' : 'Continued from ') + clip(parent.title, 44) + ' ↗', () => {
+    if (state.view === 'handoff') state.view = '';
+    setSession(parent.key);
+    renderSessions();
+    renderFlow();
+  }, 'parent-jump');
+}
+
+function renderSessionHeading() {
+  const selected = sessionSummary(state.selected);
+  const visible = !!selected && state.view !== 'handoff';
+  $('session-heading').hidden = !visible;
+  $('title-recent').disabled = state.titleBusy || !state.titleKeys.length;
+  if (!visible) return;
+  $('selected-title').textContent = selected.title;
+  const badge = parentBadge(selected.key, selected.continuedFrom);
+  $('selected-parent').replaceChildren(...(badge ? [badge] : []));
+  $('title-auto').disabled = state.titleBusy || !!selected.titleSource;
+  $('title-auto').title = selected.titleSource ? 'This session has a saved title.' : 'Generate a title with the configured utility model.';
+  $('rename-form').hidden = state.renameKey !== selected.key;
 }
 
 function clocks() {
@@ -315,11 +385,17 @@ async function request(path, options = {}) {
   return response;
 }
 const get = async path => (await request(path)).json();
+const post = async (path, data) => (await request(path, {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+})).json();
 const sessionPath = key => '/api/sessions/' + key.split(':', 1)[0] + '/' + encodeURIComponent(key.slice(key.indexOf(':') + 1));
 
 function setSession(key) {
   if (state.selected === key) return;
   state.selected = key;
+  state.renameKey = '';
+  const parents = new Map(state.snapshot.delegates.filter(edge => !edge.live).map(edge => [edge.child, edge.parent]));
+  for (let parent = parents.get(key); parent; parent = parents.get(parent)) state.expanded.add(parent);
   sessionStorage.setItem('cproc.session', key);
   state.viewId++;
   state.detailView = state.pendingView = '';
@@ -335,10 +411,10 @@ function setSession(key) {
   renderInspector();
 }
 
-function fetchDetail(key, updatedAt) {
+function fetchDetail({ key, updatedAt, title, costUsd, active }) {
   const cached = state.details.get(key);
-  if (cached?.updatedAt === updatedAt) return cached;
-  const requestKey = JSON.stringify([key, updatedAt]);
+  if (cached?.updatedAt === updatedAt && cached.title === title && cached.costUsd === costUsd && cached.active === active) return cached;
+  const requestKey = JSON.stringify([key, updatedAt, title, costUsd, active]);
   if (!state.detailRequests.has(requestKey)) {
     state.detailRequests.set(requestKey, get(sessionPath(key)).finally(() => state.detailRequests.delete(requestKey)));
   }
@@ -355,14 +431,14 @@ async function loadDetail() {
   const summaries = sessions.filter(session => keys.has(session.key));
   const parent = sessions.find(item => item.key === key);
   const relevant = runs.filter(run => keys.has(runKey(run)) || [key, parent?.id].includes(runParent(run, runs)));
-  const view = JSON.stringify([summaries.map(({ key, updatedAt, active, title }) => [key, updatedAt, active, title]),
+  const view = JSON.stringify([summaries.map(({ key, updatedAt, active, title, costUsd, cacheSavedUsd }) => [key, updatedAt, active, title, costUsd, cacheSavedUsd]),
     edges, friends.map(({ displayName, role, color, models }) => [displayName, role, color, models.map(model => [model.id, model.label, model.priceLabel])]),
     relevant.map(run => [run.id, run.role, run.model, run.phase, runKey(run), run.phase === 'running' ? null : run.updatedAt])]);
   if (view === state.pendingView || (!state.pendingView && view === state.detailView)) return;
   const version = ++state.viewId;
   state.pendingView = view;
   try {
-    const details = await Promise.all(summaries.map(async ({ key, updatedAt }) => [key, await fetchDetail(key, updatedAt)]));
+    const details = await Promise.all(summaries.map(async summary => [summary.key, await fetchDetail(summary)]));
     if (version !== state.viewId || key !== state.selected) return;
     state.details = new Map(details);
     state.detailView = view;
@@ -375,8 +451,8 @@ async function loadDetail() {
   }
 }
 
-function inspect(key, turnId, tab, run = null, worker = false) {
-  state.inspect = { key, turnId, run, worker };
+function inspect(key, turnId, tab, run = null, worker = false, toolId = null) {
+  state.inspect = { key, turnId, run, worker, toolId };
   state.tab = tab;
   state.log = null;
   renderInspector();
@@ -386,13 +462,13 @@ function branchesFor(session, key) {
   const runs = allRuns();
   const time = Date.now();
   const make = (edge, run, child) => {
-    const agent = child?.agent ?? run.agent;
-    const active = !!(child?.active || run?.phase === 'running');
+    const agent = child?.agent ?? run?.agent ?? edge.live.agent;
+    const active = !!(edge.live || child?.active || run?.phase === 'running');
     return { ...edge, key: edge.child, session: child, run, agent, active,
       role: run?.role || friendOf(agent)?.role, model: run?.model || child?.model,
-      start: child?.startedAt ?? run.startedAt, end: active ? time : child?.updatedAt ?? run.updatedAt };
+      start: child?.startedAt ?? run?.startedAt ?? edge.at, end: active ? time : child?.updatedAt ?? run?.updatedAt ?? edge.at };
   };
-  const finished = state.snapshot.delegates.filter(edge => edge.parent === key && state.details.has(edge.child)).map(edge =>
+  const finished = state.snapshot.delegates.filter(edge => edge.parent === key && (edge.live || state.details.has(edge.child))).map(edge =>
     make(edge, runs.find(run => runKey(run) === edge.child), state.details.get(edge.child)));
   for (const run of runs) {
     if (![key, session.id].includes(runParent(run, runs)) || finished.some(branch => branch.key === runKey(run))) continue;
@@ -440,9 +516,10 @@ function workers(parent, group) {
   for (const branch of group) {
     const child = branch.session;
     if (!child) {
-      const worker = button('', () => inspect(null, null, 'tools', branch.run.id, true), 'worker');
+      const worker = button('', () => inspect(branch.live ? state.selected : null, branch.turnId, 'tools',
+        branch.run?.id, false, branch.live?.toolId), 'worker');
       worker.append(node('strong', name(parent.agent) + ' → ' + name(branch.agent)),
-        node('span', (branch.active ? 'Live' : branch.run.phase) + ' · dispatched', 'subtle'));
+        node('span', branch.active ? 'Running…' : branch.run.phase, 'subtle'));
       list.append(worker);
       continue;
     }
@@ -451,7 +528,7 @@ function workers(parent, group) {
     const worker = button('', () => inspect(branch.key, first?.id, 'prompt', branch.run?.id, true), 'worker');
     const duration = Math.max(0, (last?.endedAt ?? child.updatedAt) - child.startedAt);
     const active = branch.active;
-    const status = node('span', (active ? activeLabels[child.agent] : 'Session recorded') + ' · ', 'subtle');
+    const status = node('span', (active ? activeLabels[child.agent] || 'Working' : 'Session recorded') + ' · ', 'subtle');
     const timestamp = node('span', period(duration));
     if (active) timestamp.dataset.since = child.startedAt;
     status.append(timestamp, ' · ' + child.turns.reduce((sum, turn) => sum + turn.tools.length, 0) + ' tools');
@@ -467,8 +544,19 @@ function workers(parent, group) {
   return list;
 }
 
-function renderFlow() {
+function renderFlow(reloadHandoff = false) {
   const root = $('flow'), key = state.selected, session = state.details.get(key);
+  const handoff = state.view === 'handoff';
+  $('view-handoff').setAttribute('aria-pressed', handoff);
+  $('project-handoff').hidden = !handoff;
+  root.hidden = handoff;
+  if (handoff) {
+    $('story').hidden = true;
+    $('view-graph').setAttribute('aria-pressed', false);
+    $('view-timeline').setAttribute('aria-pressed', false);
+    renderHandoff(reloadHandoff);
+    return;
+  }
   if (!session) return;
   const summary = state.snapshot.sessions.find(item => item.key === key);
   const branches = branchesFor(session, key);
@@ -486,14 +574,11 @@ function renderFlow() {
     const scroll = root.scrollTop, left = root.scrollLeft;
     const existing = state.graph;
     const info = (agent, model) => ({ name: name(agent), color: friendOf(agent)?.color, model: modelOf(agent, model) });
-    info.tokens = samples => {
-      const total = samples.reduce((sum, sample) => sum + burn(sample), 0);
-      return total ? amount.format(total) + ' tok' : '';
-    };
+    info.cost = (item, fresh) => fresh ? amount.format(item.freshTokens) + ' new · ' + usd(item.costUsd) : usd(item.costUsd);
     state.graph = storyGraph(session, branches, info, item => {
       state.graphNode = item.id;
       state.graph.select(item.id);
-      inspect(item.worker ? item.key : key, item.turnId, item.tab, item.run, !!item.worker);
+      inspect(item.worker && !item.toolId ? item.key : key, item.turnId, item.tab, item.run, !!item.worker && !item.toolId, item.toolId);
     });
     state.graph.select(state.graphNode);
     root.replaceChildren(state.graph.graph);
@@ -504,11 +589,8 @@ function renderFlow() {
   }
   state.graph = null;
   const groupsByTurn = byTurn(branches);
-  const title = node('div', null, 'flow-title');
-  title.append(node('h3', clip(summary?.title || session.title || name(session.agent), 95)),
-    node('span', summary?.active ? activeLabels[session.agent] : name(session.agent), 'chip'));
-  const parts = [title];
-  state.timelineAnchors = { start: title, latest: title };
+  const parts = [];
+  state.timelineAnchors = {};
   for (const turn of session.turns) {
     const row = node('article', null, 'turn');
     if (turn.prompt) row.append(message('You', turn.prompt, key, turn, 'prompt'));
@@ -537,8 +619,10 @@ function renderFlow() {
     }
     if (hasWorkers && turn.response) row.append(message('Synthesis', turn.response, key, turn, 'response'));
     parts.push(row);
+    state.timelineAnchors.start ??= row;
     state.timelineAnchors.latest = row;
   }
+  if (!parts.length) parts.push(node('p', 'No turns recorded.', 'empty'));
   if (session.efficiency.hints.length) {
     const hints = node('ul', null, 'hints');
     hints.append(...session.efficiency.hints.map(hint => node('li', hint)));
@@ -556,6 +640,8 @@ function renderInspector() {
   const root = $('inspect');
   const selected = state.inspect;
   const session = state.details.get(selected ? selected.key : state.selected);
+  const badge = parentBadge(selected?.key || state.selected, session?.continuedFrom);
+  $('inspector-parent').replaceChildren(...(badge ? [badge] : []));
   const turn = selected?.worker && state.tab === 'prompt' ? session?.turns.find(item => item.prompt)
     : selected?.worker && state.tab === 'response' ? session?.turns.findLast(item => item.response)
     : selected?.turnId ? session?.turns.find(item => item.id === selected.turnId)
@@ -564,7 +650,8 @@ function renderInspector() {
   root.setAttribute('aria-labelledby', 'tab-' + state.tab);
   const scroll = root.scrollTop;
   if (state.tab === 'tools') {
-    const tools = selected?.worker && session ? session.turns.flatMap(item => item.tools) : turn?.tools ?? [];
+    const tools = selected?.worker && session ? session.turns.flatMap(item => item.tools)
+      : (turn?.tools ?? []).filter(tool => !selected?.toolId || selected.toolId === tool.id);
     root.replaceChildren(node('h3', session ? name(session.agent) + ' tools' : 'Order output'));
     for (const tool of tools) {
       const block = node('div', null, 'tool');
@@ -575,6 +662,9 @@ function renderInspector() {
       if (tool.durationSec != null) details.append(node('p', 'Duration · ' + period(tool.durationSec * 1000), 'subtle'));
       block.append(details);
       const candidate = tool.taskLogPath;
+      if (selected?.toolId && !state.log && (candidate || tool.taskId)) {
+        state.log = { path: candidate, taskId: tool.taskId, session: session.id };
+      }
       if (candidate || tool.taskId) block.append(button('Tail task log', () => {
         state.log = { path: candidate, taskId: tool.taskId, session: session.id };
         void updateLog();
@@ -593,12 +683,16 @@ function renderInspector() {
     const text = turn?.[state.tab];
     root.replaceChildren(node('h3', name(session.agent)), text ? markdown(text) : node('p', 'Nothing recorded for this tab.', 'empty'));
   } else {
-    const labels = { input: 'Uncached input', cacheRead: 'Cache read', cacheWrite: 'Cache write', output: 'Output', reasoning: 'Reasoning' };
+    const labels = { input: 'Input', cacheRead: 'Cache read', cacheWrite: 'Cache write', output: 'Output', reasoning: 'Reasoning' };
     const turnOnly = !!selected?.turnId && !selected.worker && !!turn;
     const tokens = turnOnly ? Object.fromEntries(Object.keys(labels).map(key =>
       [key, turn.samples.reduce((sum, sample) => sum + sample[key], 0)])) : session.efficiency.tokens;
     const total = tokens.input + tokens.cacheRead + tokens.cacheWrite;
-    const rows = Object.entries(labels).map(([key, label]) => [label, tokens[key].toLocaleString()]);
+    const pricing = turnOnly ? turn : session;
+    const rows = Object.entries(labels).map(([key, label]) => [label, tokens[key].toLocaleString()
+      + (key === 'reasoning' ? '' : ' · ' + usd(pricing.costBreakdown[key], 4))]);
+    rows.push(['Fresh tokens', pricing.freshTokens.toLocaleString()], ['Total tokens', burn(tokens).toLocaleString()],
+      ['Total est. value', usd(pricing.costUsd, 4)], ['Saved via cache', usd(pricing.cacheSavedUsd, 4)]);
     rows.push(['Cache hit', hit(total ? tokens.cacheRead / total : null)]);
     if (!turnOnly) {
       for (const [label, window] of Object.entries(session.windows)) rows.push([label + ' token burn', burn(window).toLocaleString()]);
@@ -608,7 +702,8 @@ function renderInspector() {
     for (const [label, value] of rows) data.append(node('dt', label), node('dd', value));
     const list = node('ul', null, 'hints');
     if (!turnOnly) list.append(...session.efficiency.hints.map(hint => node('li', hint)));
-    root.replaceChildren(node('h3', name(session.agent) + (turnOnly ? ' turn totals' : ' session totals')), data, list);
+    root.replaceChildren(node('h3', name(session.agent) + (turnOnly ? ' turn totals' : ' session totals')), data,
+      node('p', 'Estimated API-equivalent value — covered by your CLI subscriptions.', 'subtle'), list);
   }
   root.scrollTop = scroll;
 }
@@ -666,7 +761,11 @@ const slots = Object.fromEntries(roles.map(role => {
 
 function saveLineup(role) {
   preferences[role] = { agent: slots[role].agent.value, model: slots[role].model.value };
-  try { localStorage.setItem('cproc.lineup', JSON.stringify(preferences)); } catch { /* Keep the lineup for this page. */ }
+  const cwd = $('workspace').value;
+  const project = state.projects.get(cwd);
+  if (project) project.preferences = { ...preferences };
+  try { localStorage.setItem(lineupKey(cwd), JSON.stringify(preferences)); }
+  catch { /* The in-memory lineup remains available. */ }
 }
 
 function renderLineup() {
@@ -674,13 +773,15 @@ function renderLineup() {
   const agentOptions = available.map(friend => [friend.agent, friend.displayName]);
   for (const role of roles) {
     const { agent, model } = slots[role];
-    const preferred = preferences[role]?.agent ?? (role === 'orchestrator'
+    const pinned = continuedSession();
+    const locked = pinned && (state.continuing.target === role || (role === 'orchestrator' && state.continuing.target === 'orchestrate'));
+    const preferred = locked ? pinned.agent : preferences[role]?.agent ?? (role === 'orchestrator'
       ? available.find(friend => friend.isOrchestrator)?.agent ?? defaultAgents[role] : defaultAgents[role]);
     options(agent, role === 'orchestrator' ? agentOptions : [['', role === 'scout' ? 'Off' : 'None'], ...agentOptions],
       role === 'orchestrator' ? available[0]?.agent : '', preferred);
-    agent.disabled = !available.length;
+    agent.disabled = !available.length || !!locked;
     const models = friendOf(agent.value)?.models ?? [];
-    const preferredModel = preferences[role]?.agent === agent.value ? preferences[role].model : undefined;
+    const preferredModel = locked ? pinned.model : preferences[role]?.agent === agent.value ? preferences[role].model : undefined;
     const defaultModel = role === 'coder' ? models.find(item => item.id === 'gpt-6.2-sol') ?? models.find(item => item.priceTier === 3)
       : role === 'reviewer' ? models.find(item => item.id === 'sonnet') ?? models.find(item => item.id === 'opus') : undefined;
     const modelOptions = [['', 'CLI default'], ...models.map(item => [item.id, item.label + ' · ' + item.priceLabel])];
@@ -697,27 +798,436 @@ function selectedTeam() {
     { agent: slots[role].agent.value, model: slots[role].model.value || undefined }]));
 }
 
-function composerState() {
-  const selected = state.snapshot?.sessions.find(session => session.key === state.selected);
+const handoffEndpoint = '/api/projects/handoff';
+const handoffTemplate = '## Current State\n\n## Recent Sessions\n\n## Key Decisions\n\n## Next Steps\n';
+
+function projectFor(cwd, reload = false) {
+  if (!cwd) return;
+  const cached = state.projects.get(cwd);
+  if (cached && (!reload || cached.loading || cached.busy)) return cached;
+  const project = cached ?? { draft: null, preferences: readLineup(cwd) };
+  state.projects.set(cwd, project);
+  project.loading = true;
+  project.error = '';
+  void get(handoffEndpoint + '?' + new URLSearchParams({ cwd })).then(data => {
+    project.data = data;
+  }).catch(error => {
+    project.data = undefined;
+    project.error = error.message;
+  }).finally(() => {
+    project.loading = false;
+    if (cwd === state.projectCwd) {
+      if (!project.preferences) syncProject(true);
+      composerState();
+    }
+    renderHandoff();
+  });
+  return project;
+}
+
+function syncProject(reload = false) {
+  const cwd = $('workspace').value;
+  const project = projectFor(cwd);
+  if (state.projectCwd === cwd && !reload) return;
+  state.projectCwd = cwd;
+  const team = project?.data?.savedTeam;
+  preferences = { ...(project?.preferences ?? (team
+    ? Object.fromEntries(roles.map(role => [role, team[role] ?? { agent: '' }])) : defaultLineup)) };
+  renderLineup();
+}
+
+function renderHandoff(reload = false) {
+  if (state.view !== 'handoff' || !state.snapshot) return;
+  const projects = state.snapshot.projects;
+  options($('handoff-workspace'), projects.map(path => [path, basename(path)]), $('workspace').value, state.handoffCwd || $('workspace').value);
+  const cwd = $('handoff-workspace').value;
+  const project = projectFor(cwd, reload);
+  const data = project?.data;
+  const content = project?.draft ?? (data?.exists ? data.content : handoffTemplate);
+  if ($('handoff-content').value !== content) $('handoff-content').value = content;
+  const dirty = project?.draft != null;
+  const status = project?.message || project?.error || (project?.loading ? 'Loading project handoff…'
+    : data?.exists ? 'Saved in .central-proc/handoff.md'
+    : data?.detectedFallback ? 'Found ' + basename(data.detectedFallback.path) + ' to import.' : 'No handoff saved for this workspace.');
+  $('handoff-status').textContent = cwd ? status : 'Choose a workspace.';
+  $('handoff-status').dataset.error = !!project?.error;
+  const unavailable = !data || project.loading || project.busy;
+  $('handoff-content').disabled = unavailable;
+  $('handoff-save').disabled = unavailable || (!dirty && !!data?.exists);
+  const model = data?.generationModel;
+  const modelNote = model ? 'Generate with ' + name(model.agent) + ' / ' + (modelOf(model.agent, model.model)?.label ?? 'CLI default')
+    : data?.generationError ?? '';
+  $('handoff-generate').disabled = unavailable || dirty || !model;
+  $('handoff-generate').title = dirty && model ? modelNote + '. Save the draft before generating an update.' : modelNote;
+  $('handoff-model').textContent = modelNote;
+  $('handoff-model').hidden = !modelNote;
+  $('handoff-import').hidden = !data?.detectedFallback;
+  $('handoff-import').disabled = unavailable || dirty;
+}
+
+async function saveHandoff(action) {
+  const cwd = $('handoff-workspace').value;
+  const project = projectFor(cwd);
+  if (!project?.data || project.loading || project.busy) return;
+  project.busy = true;
+  project.error = '';
+  project.message = action === 'generate' ? 'Generating a handoff…' : 'Saving…';
+  if (cwd === state.projectCwd) composerState();
+  renderHandoff();
+  try {
+    const patch = action === 'save' ? { content: $('handoff-content').value } : action === 'import' ? { importFallback: true } : {};
+    project.data = await post(handoffEndpoint + (action === 'generate' ? '/generate' : ''), { cwd, ...patch });
+    project.draft = null;
+  } catch (error) { project.error = error.message; }
+  finally {
+    project.busy = false;
+    project.message = '';
+    if (cwd === state.projectCwd) composerState();
+    renderHandoff();
+  }
+}
+
+async function saveProjectLineup() {
+  const cwd = $('workspace').value;
+  const project = state.projects.get(cwd);
+  const team = selectedTeam();
+  if (!project?.data || project.loading || project.busy || !team.orchestrator || state.continuing) return;
+  project.busy = true;
+  composerState();
+  renderHandoff();
+  try {
+    project.data = await post(handoffEndpoint, { cwd, team });
+    flash('Lineup saved to ' + basename(cwd) + '.');
+  } catch (error) { flash('Team lineup · ' + error.message, true); }
+  finally {
+    project.busy = false;
+    composerState();
+    renderHandoff();
+  }
+}
+
+const sessionSummary = key => state.snapshot?.sessions.find(session => session.key === key);
+const continuedSession = () => sessionSummary(state.continuing?.key);
+const ready = session => {
+  const friend = friendOf(session?.agent);
+  return !!(session?.cwd && friend?.enabled && friend.installed);
+};
+const contextOnly = session => {
+  const friend = friendOf(session?.agent);
+  return !!session && !!friend && (!friend.supportsResume || (!friend.builtin && !session.nativeSessionId));
+};
+
+function setContinue(key = state.selected) {
+  const session = sessionSummary(key);
+  if (!ready(session)) return;
+  const past = allRuns().find(run => runKey(run) === key && run.target);
+  const target = past?.target ?? (friendOf(session.agent)?.isOrchestrator ? 'orchestrate' : 'session');
+  const previous = state.continuing?.previous ?? { workspace: $('workspace').value, target: $('target').value };
+  state.continuing = { key, target, previous };
+  $('session-target').hidden = target !== 'session';
+  $('session-target').textContent = 'Direct · ' + name(session.agent);
+  $('target').value = target;
+  $('workspace').value = session.cwd;
+  if (target === 'orchestrate') state.permission = 'auto';
+  syncProject();
+  renderLineup();
+  composerState();
+  $('prompt').focus({ preventScroll: true });
+  $('order-title').closest('section').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'nearest' });
+}
+
+function clearContinue() {
+  if (!state.continuing) return;
+  const { previous } = state.continuing;
+  state.continuing = null;
+  $('target').value = previous.target;
+  if (state.snapshot.projects.includes(previous.workspace)) $('workspace').value = previous.workspace;
+  $('session-target').hidden = true;
+  syncProject();
+  renderLineup();
+  composerState();
+}
+
+function dispatchOrder() {
   const target = $('target').value, team = selectedTeam();
-  const member = team[target === 'orchestrate' ? 'orchestrator' : target];
-  const canContinue = selected && selected.agent === member?.agent && selected.cwd === $('workspace').value;
-  $('mode').options[1].disabled = !canContinue;
-  if (!canContinue) $('mode').value = 'new';
+  const session = continuedSession();
+  if (target === 'session') return { target, member: session && { agent: session.agent, model: isModelId(session.model) ? session.model : undefined } };
+  return { target, team, member: team[target === 'orchestrate' ? 'orchestrator' : target] };
+}
+
+function composerState() {
+  const selected = sessionSummary(state.selected);
+  const continuing = continuedSession();
+  const candidate = continuing ?? selected;
+  const { target, team, member } = dispatchOrder();
+  const context = contextOnly(continuing);
+  const action = contextOnly(selected) ? 'Continue with Context →' : 'Continue this session →';
+  for (const id of ['continue-header', 'continue-bottom']) {
+    $(id).textContent = action;
+    $(id).disabled = !ready(selected);
+    $(id).title = ready(selected) ? action : 'This session needs an enabled, installed friend and a known workspace.';
+  }
+  $('continue-header').hidden = $('continue-footer').hidden = !selected || state.view === 'handoff';
+  $('continue-footer-note').textContent = contextOnly(selected) ? 'Fresh turn with session context' : '';
+  $('mode-new').setAttribute('aria-pressed', !continuing);
+  $('mode-continue').setAttribute('aria-pressed', !!continuing);
+  $('mode-continue').disabled = !ready(candidate);
+  $('mode-continue').textContent = candidate ? '↩ Continue: ' + clip(candidate.title, 52) + ' (' + name(candidate.agent) + ' · ' + candidate.id.slice(0, 8) + ')' : '↩ Continue a session';
+  $('mode-clear').hidden = !continuing;
+  $('context-note').hidden = !context;
+  $('send-label').textContent = continuing ? 'Continue →' : 'Send';
+  $('workspace').disabled = $('target').disabled = !!continuing;
   $('permission').disabled = target === 'reviewer';
   $('permission').value = target === 'reviewer' ? 'safe' : state.permission;
   const safeTeam = target === 'orchestrate' && state.permission === 'safe';
-  const note = safeTeam ? teamSafeNote : target === 'scout' && !member ? 'Scout is Off. Choose a Scout agent in the team lineup to send a direct Scout order.'
+  const unsafeCustom = (target === 'reviewer' || state.permission === 'safe') && friendOf(member?.agent)?.supportsSafe === false;
+  const note = unsafeCustom ? 'This custom friend has no Safe Args. Configure read-only arguments in Friends & Setup before using Safe or Direct QA.'
+    : safeTeam ? teamSafeNote : target === 'scout' && !member ? 'Scout is Off. Choose a Scout agent in the team lineup to send a direct Scout order.'
     : target === 'reviewer' ? 'QA audits use Safe permission so the reviewer can inspect the workspace without changing files.' : '';
   $('order-note').textContent = note;
   $('order-note').hidden = !note;
-  $('team-preview').hidden = target !== 'orchestrate' || safeTeam || !team.orchestrator;
+  $('team-preview').hidden = target !== 'orchestrate' || safeTeam || !team?.orchestrator;
   $('contract').textContent = $('team-preview').hidden ? '' : teamContract(team, state.permission);
-  $('prompt').placeholder = target === 'orchestrate' ? 'What should the team work on?' : 'What should the ' + roleLabels[target].toLowerCase() + ' do?';
+  $('prompt').placeholder = continuing ? 'What would you like to follow up on?' : target === 'orchestrate'
+    ? 'What should the team work on?' : 'What should the ' + roleLabels[target].toLowerCase() + ' do?';
   const run = selectedRun();
-  $('send').disabled = state.sending || !!run || safeTeam || !member || !team.orchestrator || !$('workspace').value;
+  $('send').disabled = state.sending || !!run || safeTeam || unsafeCustom || !member || (team && !team.orchestrator)
+    || !$('workspace').value || (!!continuing && (!ready(continuing) || member.agent !== continuing.agent));
   $('stop').disabled = !run;
+  const handoff = state.projects.get($('workspace').value);
+  if (handoff?.loading && !continuing) $('send').disabled = true;
+  $('save-lineup').disabled = !handoff?.data || handoff.loading || handoff.busy || !slots.orchestrator.agent.value || !!continuing;
+  $('attach-label').hidden = !!continuing;
+  $('attach-label').classList.toggle('handoff-ready', !!handoff?.data?.exists);
+  $('attach-handoff').disabled = !handoff?.data?.exists;
+  $('attach-handoff').checked = !!handoff?.data?.exists && handoff.attach !== false;
 }
+
+const friendForm = $('friend-form');
+const friendField = name => friendForm.elements.namedItem(name);
+const listFields = ['args', 'models', 'safeArgs', 'autoArgs', 'yoloArgs'];
+const flagFields = ['modelFlag', 'resumeFlag', 'cwdFlag', 'sessionsDir'];
+const setupTabs = ['configured', 'add'];
+let setupBusy = false;
+
+function setupMessage(message, error = false) {
+  const status = $('setup-status');
+  status.textContent = message;
+  status.dataset.error = error;
+  status.hidden = !message;
+}
+
+function setupTab(active, moveFocus = false) {
+  for (const tab of setupTabs) {
+    $('setup-' + tab).hidden = tab !== active;
+    const button = $('setup-' + tab + '-tab');
+    button.setAttribute('aria-selected', tab === active);
+    button.tabIndex = tab === active ? 0 : -1;
+    if (moveFocus && tab === active) button.focus();
+  }
+}
+
+function editorField(label, name, value, type = 'text') {
+  const field = node('input');
+  field.name = name;
+  field.type = type;
+  field.value = value ?? '';
+  field.checked = type === 'checkbox' && value;
+  if (type === 'text') field.maxLength = name === 'defaultModel' ? 128 : 120;
+  field.required = name === 'displayName' || name === 'role';
+  const wrapper = node('label', label, type === 'checkbox' ? 'checkbox' : undefined);
+  wrapper.append(field);
+  return wrapper;
+}
+
+function renderSetup(friends) {
+  $('setup-tips').open = !friends.some(friend => friend.installed);
+  const cards = friends.map(friend => {
+    const profile = friend.setup;
+    const form = node('form', null, 'setup-card');
+    const heading = node('div', null, 'setup-card-head');
+    const name = node('h3', profile.displayName);
+    const status = node('span', friend.installed ? 'Ready' : 'Not found on PATH', 'setup-pill');
+    status.dataset.ready = friend.installed;
+    heading.append(portrait(friend.agent, profile.color), name, status);
+    const fields = node('div', null, 'setup-grid');
+    fields.append(editorField('Display Name', 'displayName', profile.displayName), editorField('Role', 'role', profile.role),
+      editorField('Color', 'color', profile.color, 'color'), editorField('Default Model', 'defaultModel', profile.defaultModel),
+      editorField('Enabled', 'enabled', profile.enabled, 'checkbox'));
+    const actions = node('div', null, 'setup-buttons');
+    if (!friend.builtin) actions.append(button('Remove', event => {
+      const action = event.currentTarget;
+      if (action.dataset.confirm !== 'true') {
+        action.dataset.confirm = 'true';
+        action.textContent = 'Confirm removal';
+        return;
+      }
+      void saveSetup(action, '/api/friends/' + encodeURIComponent(friend.agent), 'DELETE', undefined, 'Friend removed.');
+    }, 'secondary'));
+    const save = node('button', 'Save changes', 'secondary');
+    save.type = 'submit';
+    actions.append(save);
+    form.append(heading, node('p', friend.binaryPath || 'Install ' + friend.command + ' and run it in a terminal to sign in.', 'setup-path'), fields, actions);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const fields = new FormData(form);
+      const payload = { id: friend.agent, ...Object.fromEntries(fields), enabled: fields.has('enabled'), defaultModel: fields.get('defaultModel').trim() || null };
+      void saveSetup(save, '/api/friends', 'POST', payload, 'Changes saved.');
+    });
+    return form;
+  });
+  $('setup-list').replaceChildren(...cards);
+}
+
+function promptFlagState() {
+  const flagMode = friendField('promptMode').value === 'flag';
+  $('prompt-flag-field').hidden = !flagMode;
+  friendField('promptFlag').required = flagMode;
+  $('windows-prompt-tip').hidden = friendField('promptMode').value === 'stdin'
+    || !/^Win/i.test(navigator.userAgentData?.platform || navigator.platform);
+}
+
+function pickPreset(preset) {
+  friendForm.reset();
+  const values = { ...preset.cli, id: preset.id === 'custom' ? '' : preset.id, displayName: preset.displayName, role: preset.role, color: preset.color };
+  for (const [key, value] of Object.entries(values)) {
+    const field = friendField(key);
+    if (field) field.value = Array.isArray(value) ? value.join('\n') : value;
+  }
+  promptFlagState();
+  friendField(preset.id === 'custom' ? 'id' : 'displayName').focus();
+}
+
+async function openSetup() {
+  if ($('setup').open) return;
+  setupMessage('');
+  setupTab('configured');
+  $('setup').showModal();
+  if (state.snapshot) renderSetup(state.snapshot.friends);
+  try {
+    const [presets, snapshot, settings] = await Promise.all([get('/api/presets'), state.snapshot ?? get('/api/snapshot'), get('/api/settings')]);
+    if (!state.snapshot) renderSetup(snapshot.friends);
+    $('preset-list').replaceChildren(...presets.map(preset => button(preset.label, () => pickPreset(preset), 'secondary')));
+    renderUtility(settings);
+  } catch (error) { setupMessage(error.message, true); }
+}
+
+const utilityValue = choice => choice ? JSON.stringify({ agent: choice.agent, model: choice.model }) : '';
+function renderUtility(settings) {
+  const suggestion = utilityValue(settings.suggestedTitleModel);
+  const choices = settings.titleModels.map(choice => [utilityValue(choice), choice.label + (utilityValue(choice) === suggestion ? ' · Suggested' : '')]);
+  const current = utilityValue(settings.titleModel);
+  if (current && !choices.some(([value]) => value === current)) choices.unshift([current, 'Unavailable · ' + settings.titleModel.model]);
+  options($('utility-model'), [['', 'Off'], ...choices], '', current);
+}
+
+$('utility-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  event.submitter.disabled = true;
+  try {
+    const value = $('utility-model').value;
+    renderUtility(await post('/api/settings', { titleModel: value ? JSON.parse(value) : null }));
+    setupMessage('Utility model saved.');
+  } catch (error) { setupMessage(error.message, true); }
+  finally { event.submitter.disabled = false; }
+});
+
+function titleProgress(text, error = false) {
+  $('title-progress').textContent = text;
+  $('title-progress').dataset.error = error;
+  $('title-progress').hidden = !text;
+}
+
+async function generateTitles(keys) {
+  if (!keys.length || state.titleBusy) return;
+  state.titleBusy = true;
+  renderSessionHeading();
+  let completed = 0;
+  try {
+    for (const key of keys) {
+      titleProgress('Titling ' + (completed + 1) + ' of ' + keys.length + '…');
+      await post('/api/titles/generate', { keys: [key] });
+      completed++;
+      void refresh();
+    }
+    titleProgress('Saved ' + completed + (completed === 1 ? ' title.' : ' titles.'));
+  } catch (error) { titleProgress((completed ? 'Saved ' + completed + '. ' : '') + error.message, true); }
+  finally { state.titleBusy = false; renderSessionHeading(); }
+}
+
+$('title-recent').addEventListener('click', () => void generateTitles(state.titleKeys));
+$('title-auto').addEventListener('click', () => void generateTitles([state.selected]));
+$('title-rename').addEventListener('click', () => {
+  state.renameKey = state.selected;
+  $('rename-value').value = sessionSummary(state.selected).title;
+  renderSessionHeading();
+  $('rename-value').select();
+  $('rename-value').focus();
+});
+$('rename-cancel').addEventListener('click', () => { state.renameKey = ''; renderSessionHeading(); });
+$('rename-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const key = state.renameKey;
+  event.submitter.disabled = true;
+  try {
+    await post('/api/titles/rename', { key, title: $('rename-value').value });
+    if (key === state.renameKey) state.renameKey = '';
+    titleProgress('Title saved.');
+    await refresh();
+  } catch (error) { titleProgress(error.message, true); }
+  finally { event.submitter.disabled = false; renderSessionHeading(); }
+});
+
+async function saveSetup(button, path, method, body, message) {
+  if (setupBusy) return;
+  setupBusy = button.disabled = true;
+  setupMessage('');
+  try {
+    await request(path, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+    const [snapshot, settings] = await Promise.all([get('/api/snapshot'), get('/api/settings')]);
+    renderSetup(snapshot.friends);
+    renderUtility(settings);
+    if ($('setup-configured').hidden) {
+      friendForm.reset();
+      promptFlagState();
+      setupTab('configured', true);
+    }
+    setupMessage(message);
+    void refresh();
+  } catch (error) { setupMessage(error.message, true); }
+  finally { setupBusy = button.disabled = false; }
+}
+
+$('setup-open').addEventListener('click', openSetup);
+$('setup').addEventListener('close', () => renderHandoff(true));
+for (const tab of setupTabs) {
+  const item = $('setup-' + tab + '-tab');
+  item.addEventListener('click', () => setupTab(tab));
+  item.addEventListener('keydown', event => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    setupTab(event.key === 'Home' ? 'configured' : event.key === 'End' ? 'add' : setupTabs.find(value => value !== tab), true);
+  });
+}
+friendField('promptMode').addEventListener('change', promptFlagState);
+friendForm.addEventListener('submit', event => {
+  event.preventDefault();
+  const value = name => friendField(name).value.trim();
+  const id = value('id');
+  if (friendOf(id)) {
+    setupMessage('That ID already belongs to a configured friend. Choose another ID.', true);
+    return;
+  }
+  const cli = { command: value('command'), promptMode: value('promptMode') };
+  for (const key of listFields) {
+    const values = value(key).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (values.length) cli[key] = values;
+  }
+  for (const key of flagFields) if (value(key)) cli[key] = value(key);
+  if (cli.promptMode === 'flag') cli.promptFlag = value('promptFlag');
+  void saveSetup(event.submitter, '/api/friends', 'POST',
+    { id, displayName: value('displayName'), role: value('role'), color: value('color'), cli }, 'Friend added.');
+});
 
 function connection(live, label) {
   const pill = $('connection');
@@ -754,6 +1264,7 @@ async function refresh() {
       sessionStorage.removeItem('cproc.session');
       $('flow').replaceChildren(node('p', 'The selected session is no longer available.', 'empty'));
     }
+    if (state.continuing && !continuedSession()) clearContinue();
     renderLineup();
     renderSessions();
   } catch {
@@ -802,7 +1313,29 @@ for (const id of ['search', 'project-filter', 'agent-filter', 'orchestrated-only
   if (!state.snapshot) return;
   renderSessions();
 });
-$('workspace').addEventListener('change', composerState);
+$('workspace').addEventListener('change', () => { syncProject(); composerState(); });
+$('save-lineup').addEventListener('click', () => void saveProjectLineup());
+$('attach-handoff').addEventListener('change', () => {
+  const project = state.projects.get($('workspace').value);
+  if (project) project.attach = $('attach-handoff').checked;
+});
+$('handoff-workspace').addEventListener('change', () => {
+  state.handoffCwd = $('handoff-workspace').value;
+  renderHandoff(true);
+});
+$('handoff-content').addEventListener('input', () => {
+  const project = projectFor($('handoff-workspace').value);
+  const content = $('handoff-content').value;
+  project.draft = content === (project.data?.exists ? project.data.content : handoffTemplate) ? null : content;
+  project.error = '';
+  renderHandoff();
+});
+for (const action of ['save', 'import', 'generate']) $('handoff-' + action).addEventListener('click', () => void saveHandoff(action));
+for (const id of ['continue-header', 'continue-bottom', 'mode-continue']) $(id).addEventListener('click', () => {
+  if (id === 'mode-continue' && state.continuing) $('prompt').focus();
+  else setContinue();
+});
+for (const id of ['mode-new', 'mode-clear']) $(id).addEventListener('click', clearContinue);
 $('target').addEventListener('change', () => {
   if ($('target').value === 'orchestrate') state.permission = 'auto';
   composerState();
@@ -815,10 +1348,13 @@ $('lounge-toggle').addEventListener('click', () => {
   $('lounge-toggle').textContent = visible ? 'Collapse lounge' : 'Expand lounge';
   lounge.setVisible(visible);
 });
-for (const view of ['graph', 'timeline']) $('view-' + view).addEventListener('click', () => {
+for (const view of ['graph', 'timeline', 'handoff']) $('view-' + view).addEventListener('click', () => {
   state.view = view;
+  if (view === 'handoff' && !state.handoffCwd) state.handoffCwd = sessionSummary(state.selected)?.cwd || $('workspace').value;
   $('flow').scrollTop = $('flow').scrollLeft = 0;
-  renderFlow();
+  renderSessionHeading();
+  composerState();
+  renderFlow(view === 'handoff');
 });
 for (const item of document.querySelectorAll('[data-jump]')) item.addEventListener('click', () => jumpTo(item.dataset.jump));
 for (const item of document.querySelectorAll('[data-zoom]')) item.addEventListener('click', () => {
@@ -844,12 +1380,12 @@ $('composer').addEventListener('submit', async event => {
   if ($('send').disabled || !$('prompt').value.trim()) return;
   state.sending = true;
   composerState();
-  const continueSession = $('mode').value === 'continue';
-  const target = $('target').value, team = selectedTeam(), member = team[target === 'orchestrate' ? 'orchestrator' : target];
+  const session = continuedSession(), { target, team, member } = dispatchOrder();
   state.orderOrigin = state.selected;
   const body = {
-    ...member, target, team, cwd: $('workspace').value, prompt: $('prompt').value,
-    resume: continueSession ? state.selected.slice(state.selected.indexOf(':') + 1) : undefined,
+    ...member, target: team ? target : undefined, team, cwd: $('workspace').value, prompt: $('prompt').value,
+    resume: session?.id,
+    attachHandoff: !session && $('attach-handoff').checked,
     permission: target === 'reviewer' ? 'safe' : $('permission').value,
   };
   try {
@@ -857,6 +1393,7 @@ $('composer').addEventListener('submit', async event => {
     const run = await response.json();
     state.run = run.id;
     $('prompt').value = '';
+    if (run.continuation === 'context') clearContinue();
     flash('Order brewing · ' + name(run.agent));
     inspect('', null, 'tools', run.id);
     void refresh();
@@ -877,5 +1414,5 @@ setInterval(() => { if (!document.hidden) { clocks(); void updateLog(); } }, 150
 void connect();
 import { coffeehouse, portrait } from './coffeehouse.js';
 import { byTurn, storyGraph, storyLine } from './graph.js';
-import { modelPrice, roleLabels, teamContract, teamSafeNote, workerRoles } from './shared.js';
+import { isModelId, modelPrice, roleLabels, teamContract, teamSafeNote, workerRoles } from './shared.js';
 
