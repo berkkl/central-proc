@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#19120f">
+  <title>Central Proc</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <a class="wordmark" href="/" aria-label="Central Proc home">
+      <svg viewBox="0 0 38 38" aria-hidden="true" fill="none">
+        <rect width="38" height="38" rx="11" fill="#c76942"/>
+        <path d="M9 17h17v5a7 7 0 0 1-7 7h-3a7 7 0 0 1-7-7v-5Zm17 1h3a3 3 0 0 1 0 6h-4M8 31h22M14 13c-3-3 3-3 1-6m5 6c-3-3 3-3 1-6" stroke="#21130e" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>Central <em>Proc</em></span>
+    </a>
+    <span class="connection" id="connection" role="status"><i></i> Connecting</span>
+  </header>
+
+  <main>
+    <section class="couch" aria-labelledby="couch-title">
+      <div class="section-head">
+        <div><h1 id="couch-title">The Orange Couch</h1><p>Coffeehouse floor</p></div>
+        <button type="button" id="lounge-toggle" class="secondary" aria-expanded="true" aria-controls="lounge">Collapse lounge</button>
+      </div>
+      <div id="lounge" class="lounge">
+        <div class="lounge-stage">
+          <canvas id="coffeehouse" aria-label="Pixel-art coffeehouse. Choose a friend in the roster below to focus their sessions."></canvas>
+          <div class="lounge-tooltip" id="lounge-tooltip" hidden></div>
+        </div>
+      </div>
+      <div class="friends" id="friends" aria-live="polite"></div>
+    </section>
+
+    <div class="layout">
+      <aside class="panel chalkboard" aria-labelledby="chalkboard-title">
+        <div class="panel-heading"><h2 id="chalkboard-title">The Chalkboard</h2><span id="session-count"></span></div>
+        <div class="filters">
+          <label class="search"><span class="sr-only">Search sessions</span><input id="search" type="search" placeholder="Search sessions"></label>
+          <label><span>Workspace</span><select id="project-filter"><option value="">All workspaces</option></select></label>
+          <label><span>Friend</span><select id="agent-filter"><option value="">All friends</option></select></label>
+          <label class="checkbox"><input id="orchestrated-only" type="checkbox"> Orchestrated only</label>
+        </div>
+        <nav class="session-list" id="sessions" aria-label="Sessions"></nav>
+      </aside>
+
+      <section class="panel table" aria-labelledby="table-title">
+        <div class="panel-heading">
+          <h2 id="table-title">The Table</h2>
+          <div class="view-toggle" role="group" aria-label="Session view">
+            <button type="button" id="view-graph" aria-pressed="false">Graph</button>
+            <button type="button" id="view-timeline" aria-pressed="true">Timeline</button>
+          </div>
+        </div>
+        <div class="story" id="story" hidden>
+          <p id="story-line"></p>
+          <div class="story-actions">
+            <div class="jump-pills" role="group" aria-label="Jump through session">
+              <button type="button" data-jump="start">Start</button>
+              <button type="button" data-jump="delegations">Delegations</button>
+              <button type="button" data-jump="latest">Latest</button>
+            </div>
+            <div class="zoom" id="graph-zoom" role="group" aria-label="Graph zoom" hidden>
+              <button type="button" data-zoom="fit">Fit</button>
+              <button type="button" data-zoom="out" aria-label="Zoom out">−</button>
+              <button type="button" data-zoom="in" aria-label="Zoom in">+</button>
+            </div>
+          </div>
+        </div>
+        <div id="flow" class="flow"><p class="empty">Waiting for session history…</p></div>
+      </section>
+
+      <aside class="panel inspector" aria-labelledby="inspector-title">
+        <div class="panel-heading"><h2 id="inspector-title">Deep Inspector</h2></div>
+        <div class="tabs" role="tablist" aria-label="Inspect">
+          <button id="tab-prompt" role="tab" aria-controls="inspect" aria-selected="true" data-tab="prompt">Prompt</button>
+          <button id="tab-response" role="tab" aria-controls="inspect" aria-selected="false" data-tab="response">Response</button>
+          <button id="tab-tools" role="tab" aria-controls="inspect" aria-selected="false" data-tab="tools">Tools &amp; Live Log</button>
+          <button id="tab-tokens" role="tab" aria-controls="inspect" aria-selected="false" data-tab="tokens">Tokens &amp; Efficiency</button>
+        </div>
+        <div id="inspect" class="inspect" role="tabpanel" aria-labelledby="tab-prompt" tabindex="0"><p class="empty">Select a turn or a worker to inspect it.</p></div>
+      </aside>
+    </div>
+
+    <section class="order panel" aria-labelledby="order-title">
+      <div class="panel-heading">
+        <h2 id="order-title">Order Up</h2>
+        <output id="order-status" role="status"></output>
+      </div>
+      <form id="composer">
+        <fieldset class="team-lineup">
+          <legend>Team lineup</legend>
+          <div id="team-slots" class="team-slots"></div>
+        </fieldset>
+        <div class="order-fields">
+          <label>Dispatch target<select id="target">
+            <option value="orchestrate">Orchestrate Team</option>
+            <option value="coder">Direct · Coder</option>
+            <option value="reviewer">Direct · QA Audit</option>
+            <option value="scout">Direct · Scout</option>
+          </select></label>
+          <label>Workspace<select id="workspace" required></select></label>
+          <label>Session<select id="mode"><option value="new">New</option><option value="continue">Continue</option></select></label>
+          <label>Permission<select id="permission" aria-describedby="order-note"><option value="safe">Safe</option><option value="auto" selected>Auto</option></select></label>
+        </div>
+        <p id="order-note" class="order-note" role="status" hidden></p>
+        <details id="team-preview" class="team-preview">
+          <summary>Team contract</summary>
+          <pre id="contract"></pre>
+        </details>
+        <div id="headroom" class="headroom">Waiting for agent availability…</div>
+        <div class="order-input">
+          <label class="sr-only" for="prompt">Order prompt</label>
+          <textarea id="prompt" placeholder="What should the team work on?" required rows="2"></textarea>
+          <button type="button" id="stop" class="secondary" disabled>Stop</button>
+          <button type="submit" class="primary" id="send" disabled>Send <kbd id="send-shortcut">Ctrl↵</kbd></button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <dialog id="auth">
+    <form id="auth-form">
+      <h2>Connect to Central Proc</h2>
+      <label>Bearer token<input id="token" type="password" required autocomplete="off"></label>
+      <button type="submit" class="primary">Connect</button>
+    </form>
+  </dialog>
+</body>
+</html>

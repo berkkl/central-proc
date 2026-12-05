@@ -1,0 +1,40 @@
+{
+  "name": "central-proc",
+  "version": "0.1.0",
+  "description": "The One Where Your AI Agents Hang Out — local multi-agent observatory & control plane for Antigravity, Codex, Claude Code, and Grok.",
+  "type": "module",
+  "files": ["bin", "src", "web"],
+  "license": "MIT",
+  "author": "Berk Kalelioğlu",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/berkkl/central-proc.git"
+  },
+  "homepage": "https://github.com/berkkl/central-proc#readme",
+  "bugs": {
+    "url": "https://github.com/berkkl/central-proc/issues"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "bin": {
+    "cproc": "./bin/central-proc.mjs",
+    "central-proc": "./bin/central-proc.mjs"
+  },
+  "scripts": {
+    "start": "node bin/central-proc.mjs",
+    "dev": "node bin/central-proc.mjs --no-open",
+    "test": "node --test tests/*.test.ts"
+  },
+  "keywords": [
+    "ai-agents",
+    "multi-agent",
+    "observability",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "grok",
+    "developer-tools",
+    "dashboard"
+  ]
+}
