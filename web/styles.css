@@ -134,7 +134,7 @@ input[type="checkbox"] { margin: 0; accent-color: var(--orange); }
 .graph-pill.edge { fill: #261b16; stroke: #584032; }
 .graph-pill.price-tag { stroke: #91693e; }
 .turn { position: relative; display: grid; gap: .7rem; padding: 0 0 1rem .72rem; margin: 0 0 .35rem .2rem; border-left: 1px solid #694838; }
-.message { padding: .65rem .7rem; background: var(--lift); border: 1px solid var(--line); border-radius: 8px; }
+.message { min-width: 0; padding: .65rem .7rem; background: var(--lift); border: 1px solid var(--line); border-radius: 8px; }
 .message.user { background: #38251d; border-color: #614333; }
 .message-title { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem; margin-bottom: .35rem; }
 .message-title strong { color: var(--orange); font-size: .77rem; }
@@ -144,6 +144,15 @@ input[type="checkbox"] { margin: 0; accent-color: var(--orange); }
 .markdown > * + * { margin-top: .45rem; }
 .markdown h4, .markdown h5, .markdown h6 { font-size: 1em; margin-bottom: 0; }
 .markdown p { white-space: pre-wrap; }
+.markdown-table { max-width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; }
+.markdown-table:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+.markdown-table table { width: 100%; border-collapse: collapse; overflow-wrap: normal; font-variant-numeric: tabular-nums; }
+.markdown-table :is(th, td) { padding: .42rem .65rem; text-align: left; vertical-align: top; }
+.markdown-table th { background: var(--inset); color: var(--gold); font-weight: 650; }
+.markdown-table td { border-top: 1px solid var(--line); }
+.markdown-table tbody tr:nth-child(even) { background: var(--panel); }
+.markdown-table [data-align="center"] { text-align: center; }
+.markdown-table [data-align="right"] { text-align: right; }
 .markdown ul, .markdown ol { padding-left: 1.4rem; margin-bottom: .15rem; }
 .markdown blockquote { margin-inline: 0; border-left: 2px solid var(--orange); padding-left: .55rem; color: var(--muted); }
 .markdown code, kbd { font-family: var(--mono); }

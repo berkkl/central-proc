@@ -239,7 +239,7 @@ export class Dispatcher {
       prompt: 'Read-only QA audit. Inspect the work and report findings with evidence. Do not modify files.\n\n' + options.prompt };
     if (orchestrates) options = { ...options, prompt: teamContract(team, permission) + '\n\n' + options.prompt };
     if (options.attachHandoff) options = { ...options,
-      prompt: 'Read .central-proc/handoff.md first for current project state and next steps.\n\n' + options.prompt };
+      prompt: 'Read ' + (options.handoffPath ?? '.central-proc/handoff.md') + ' first for current project state and next steps.\n\n' + options.prompt };
     options = { ...options, model, role: options.role || friend.role };
     const id = randomUUID();
     const recorded = !!friend.cli || continuation === 'context';

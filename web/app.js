@@ -81,21 +81,77 @@ function inline(target, text) {
   target.append(text.slice(start));
 }
 
+function tableCells(line) {
+  const cells = [''];
+  // Keep escaped pipes and inline code inside the current cell.
+  for (const token of line.trim().match(/\\[\\|]|`[^`]+`|[^`\\|]+|./g) ?? []) {
+    if (token === '|') cells.push('');
+    else cells[cells.length - 1] += token === '\\\\' ? '\\' : token.replaceAll('\\|', '|');
+  }
+  if (cells.length === 1) return [];
+  if (cells[0] === '') cells.shift();
+  if (cells.at(-1) === '') cells.pop();
+  return cells.map(cell => cell.trim());
+}
+
+function appendMarkdownTable(root, lines, start) {
+  if (!lines[start].includes('|') || !/^ *[:|\-][\t :|\-]*$/.test(lines[start + 1] ?? '')) return;
+  const headers = tableCells(lines[start]);
+  const dividers = tableCells(lines[start + 1]);
+  if (!headers.length || headers.length !== dividers.length || !dividers.every(cell => /^:?-+:?$/.test(cell))) return;
+
+  const alignments = dividers.map(cell => cell.endsWith(':') ? (cell.startsWith(':') ? 'center' : 'right') : 'left');
+  const scroll = node('div', null, 'markdown-table');
+  scroll.tabIndex = 0;
+  scroll.setAttribute('role', 'group');
+  scroll.setAttribute('aria-label', 'Scrollable table');
+  const table = node('table');
+  const appendRow = (section, values, tag) => {
+    const row = section.insertRow();
+    for (const [i, alignment] of alignments.entries()) {
+      const cell = node(tag);
+      if (tag === 'th') cell.scope = 'col';
+      cell.dataset.align = alignment;
+      inline(cell, values[i] ?? '');
+      row.append(cell);
+    }
+  };
+  appendRow(table.createTHead(), headers, 'th');
+  const body = table.createTBody();
+  let next = start + 2;
+  while (next < lines.length && lines[next].includes('|')) {
+    if (/^\s*(?:#{1,6}\s|>|[-*+]\s|\d+\.\s|`{3,}|~{3,})/.test(lines[next])) break;
+    const cells = tableCells(lines[next]);
+    if (!cells.length) break;
+    appendRow(body, cells, 'td');
+    next++;
+  }
+  scroll.append(table);
+  root.append(scroll);
+  return next - 1;
+}
+
 function markdown(text) {
   const root = node('div', null, 'markdown');
   if (!text) return root;
   const lines = text.replace(/\r/g, '').split('\n');
-  let current, list, fence;
-  for (const line of lines) {
-    if (/^```/.test(line)) {
-      if (fence) { fence = null; continue; }
+  let current, list, fence, fenceMarker;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1].startsWith(fenceMarker) && !marker[2].trim()) fence = null;
+      else fence.append(line + '\n');
+      continue;
+    }
+    if (marker) {
       current = list = null;
+      fenceMarker = marker[1];
       fence = node('code');
       const pre = node('pre');
       pre.append(fence);
       root.append(pre);
-    } else if (fence) fence.append((fence.textContent ? '\n' : '') + line);
-    else if (!line.trim()) current = list = null;
+    } else if (!line.trim()) current = list = null;
     else if (/^#{1,6}\s/.test(line)) {
       const heading = node('h' + Math.min(6, 3 + line.indexOf(' ')));
       inline(heading, line.replace(/^#+\s+/, ''));
@@ -115,6 +171,12 @@ function markdown(text) {
       current = list = null;
     } else {
       list = null;
+      const tableEnd = appendMarkdownTable(root, lines, i);
+      if (tableEnd !== undefined) {
+        current = null;
+        i = tableEnd;
+        continue;
+      }
       if (!current) { current = node('p'); root.append(current); }
       else current.append('\n');
       inline(current, line);
@@ -393,6 +455,7 @@ const sessionPath = key => '/api/sessions/' + key.split(':', 1)[0] + '/' + encod
 function setSession(key) {
   if (state.selected === key) return;
   state.selected = key;
+  state.handoffCwd = sessionSummary(key)?.cwd;
   state.renameKey = '';
   const parents = new Map(state.snapshot.delegates.filter(edge => !edge.live).map(edge => [edge.child, edge.parent]));
   for (let parent = parents.get(key); parent; parent = parents.get(parent)) state.expanded.add(parent);
@@ -762,8 +825,7 @@ const slots = Object.fromEntries(roles.map(role => {
 function saveLineup(role) {
   preferences[role] = { agent: slots[role].agent.value, model: slots[role].model.value };
   const cwd = $('workspace').value;
-  const project = state.projects.get(cwd);
-  if (project) project.preferences = { ...preferences };
+  workspacePreferences.set(cwd, { ...preferences });
   try { localStorage.setItem(lineupKey(cwd), JSON.stringify(preferences)); }
   catch { /* The in-memory lineup remains available. */ }
 }
@@ -799,25 +861,33 @@ function selectedTeam() {
 }
 
 const handoffEndpoint = '/api/projects/handoff';
+const workspacePreferences = new Map();
 const handoffTemplate = '## Current State\n\n## Recent Sessions\n\n## Key Decisions\n\n## Next Steps\n';
+
+function projectUrl(cwd, endpoint = handoffEndpoint) {
+  const query = new URLSearchParams({ cwd });
+  if (sessionSummary(state.selected)?.cwd === cwd) query.set('session', state.selected);
+  return endpoint + '?' + query;
+}
 
 function projectFor(cwd, reload = false) {
   if (!cwd) return;
-  const cached = state.projects.get(cwd);
+  const url = projectUrl(cwd);
+  const cached = state.projects.get(url);
   if (cached && (!reload || cached.loading || cached.busy)) return cached;
-  const project = cached ?? { draft: null, preferences: readLineup(cwd) };
-  state.projects.set(cwd, project);
+  const project = cached ?? { draft: null };
+  state.projects.set(url, project);
   project.loading = true;
   project.error = '';
-  void get(handoffEndpoint + '?' + new URLSearchParams({ cwd })).then(data => {
+  void get(url).then(data => {
     project.data = data;
   }).catch(error => {
     project.data = undefined;
     project.error = error.message;
   }).finally(() => {
     project.loading = false;
-    if (cwd === state.projectCwd) {
-      if (!project.preferences) syncProject(true);
+    if (cwd === state.projectCwd && url === projectUrl(cwd)) {
+      if (!workspacePreferences.has(cwd)) syncProject(true);
       composerState();
     }
     renderHandoff();
@@ -831,7 +901,7 @@ function syncProject(reload = false) {
   if (state.projectCwd === cwd && !reload) return;
   state.projectCwd = cwd;
   const team = project?.data?.savedTeam;
-  preferences = { ...(project?.preferences ?? (team
+  preferences = { ...(workspacePreferences.get(cwd) ?? readLineup(cwd) ?? (team
     ? Object.fromEntries(roles.map(role => [role, team[role] ?? { agent: '' }])) : defaultLineup)) };
   renderLineup();
 }
@@ -846,14 +916,17 @@ function renderHandoff(reload = false) {
   const content = project?.draft ?? (data?.exists ? data.content : handoffTemplate);
   if ($('handoff-content').value !== content) $('handoff-content').value = content;
   const dirty = project?.draft != null;
-  const status = project?.message || project?.error || (project?.loading ? 'Loading project handoff…'
-    : data?.exists ? 'Saved in .central-proc/handoff.md'
+  const conflict = dirty && data && project.draftRevision !== data.revision;
+  const status = project?.message || project?.error || (conflict ? 'The saved handoff changed. Your draft is still here.'
+    : !data && project?.loading ? 'Loading project handoff…'
+    : data?.exists ? 'Saved in ' + data.relativePath
     : data?.detectedFallback ? 'Found ' + basename(data.detectedFallback.path) + ' to import.' : 'No handoff saved for this workspace.');
   $('handoff-status').textContent = cwd ? status : 'Choose a workspace.';
   $('handoff-status').dataset.error = !!project?.error;
-  const unavailable = !data || project.loading || project.busy;
+  const unavailable = !data || project.busy;
   $('handoff-content').disabled = unavailable;
-  $('handoff-save').disabled = unavailable || (!dirty && !!data?.exists);
+  $('handoff-save').disabled = unavailable || project.loading || conflict || (!dirty && !!data?.exists);
+  $('handoff-reload').hidden = !conflict;
   const model = data?.generationModel;
   const modelNote = model ? 'Generate with ' + name(model.agent) + ' / ' + (modelOf(model.agent, model.model)?.label ?? 'CLI default')
     : data?.generationError ?? '';
@@ -875,9 +948,11 @@ async function saveHandoff(action) {
   if (cwd === state.projectCwd) composerState();
   renderHandoff();
   try {
-    const patch = action === 'save' ? { content: $('handoff-content').value } : action === 'import' ? { importFallback: true } : {};
-    project.data = await post(handoffEndpoint + (action === 'generate' ? '/generate' : ''), { cwd, ...patch });
+    const patch = action === 'save' ? { content: $('handoff-content').value, revision: project.draftRevision ?? project.data.revision }
+      : action === 'import' ? { importFallback: true, revision: project.data.revision } : {};
+    project.data = await post(projectUrl(cwd, handoffEndpoint + (action === 'generate' ? '/generate' : '')), { cwd, ...patch });
     project.draft = null;
+    project.draftRevision = undefined;
   } catch (error) { project.error = error.message; }
   finally {
     project.busy = false;
@@ -889,14 +964,14 @@ async function saveHandoff(action) {
 
 async function saveProjectLineup() {
   const cwd = $('workspace').value;
-  const project = state.projects.get(cwd);
+  const project = state.projects.get(projectUrl(cwd));
   const team = selectedTeam();
   if (!project?.data || project.loading || project.busy || !team.orchestrator || state.continuing) return;
   project.busy = true;
   composerState();
   renderHandoff();
   try {
-    project.data = await post(handoffEndpoint, { cwd, team });
+    project.data = await post(projectUrl(cwd), { cwd, team });
     flash('Lineup saved to ' + basename(cwd) + '.');
   } catch (error) { flash('Team lineup · ' + error.message, true); }
   finally {
@@ -994,7 +1069,7 @@ function composerState() {
   $('send').disabled = state.sending || !!run || safeTeam || unsafeCustom || !member || (team && !team.orchestrator)
     || !$('workspace').value || (!!continuing && (!ready(continuing) || member.agent !== continuing.agent));
   $('stop').disabled = !run;
-  const handoff = state.projects.get($('workspace').value);
+  const handoff = state.projects.get(projectUrl($('workspace').value));
   if (handoff?.loading && !continuing) $('send').disabled = true;
   $('save-lineup').disabled = !handoff?.data || handoff.loading || handoff.busy || !slots.orchestrator.agent.value || !!continuing;
   $('attach-label').hidden = !!continuing;
@@ -1316,7 +1391,7 @@ for (const id of ['search', 'project-filter', 'agent-filter', 'orchestrated-only
 $('workspace').addEventListener('change', () => { syncProject(); composerState(); });
 $('save-lineup').addEventListener('click', () => void saveProjectLineup());
 $('attach-handoff').addEventListener('change', () => {
-  const project = state.projects.get($('workspace').value);
+  const project = state.projects.get(projectUrl($('workspace').value));
   if (project) project.attach = $('attach-handoff').checked;
 });
 $('handoff-workspace').addEventListener('change', () => {
@@ -1326,9 +1401,17 @@ $('handoff-workspace').addEventListener('change', () => {
 $('handoff-content').addEventListener('input', () => {
   const project = projectFor($('handoff-workspace').value);
   const content = $('handoff-content').value;
+  if (project.draft == null) project.draftRevision = project.data.revision;
   project.draft = content === (project.data?.exists ? project.data.content : handoffTemplate) ? null : content;
+  if (project.draft == null) project.draftRevision = undefined;
   project.error = '';
   renderHandoff();
+});
+$('handoff-reload').addEventListener('click', () => {
+  const project = projectFor($('handoff-workspace').value);
+  project.draft = null;
+  project.draftRevision = undefined;
+  renderHandoff(true);
 });
 for (const action of ['save', 'import', 'generate']) $('handoff-' + action).addEventListener('click', () => void saveHandoff(action));
 for (const id of ['continue-header', 'continue-bottom', 'mode-continue']) $(id).addEventListener('click', () => {
@@ -1350,7 +1433,7 @@ $('lounge-toggle').addEventListener('click', () => {
 });
 for (const view of ['graph', 'timeline', 'handoff']) $('view-' + view).addEventListener('click', () => {
   state.view = view;
-  if (view === 'handoff' && !state.handoffCwd) state.handoffCwd = sessionSummary(state.selected)?.cwd || $('workspace').value;
+  if (view === 'handoff') state.handoffCwd = sessionSummary(state.selected)?.cwd || $('workspace').value;
   $('flow').scrollTop = $('flow').scrollLeft = 0;
   renderSessionHeading();
   composerState();
@@ -1389,7 +1472,8 @@ $('composer').addEventListener('submit', async event => {
     permission: target === 'reviewer' ? 'safe' : $('permission').value,
   };
   try {
-    const response = await request('/api/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const endpoint = body.attachHandoff ? projectUrl(body.cwd, '/api/run') : '/api/run';
+    const response = await request(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const run = await response.json();
     state.run = run.id;
     $('prompt').value = '';
@@ -1411,6 +1495,7 @@ $('stop').addEventListener('click', async () => {
 });
 
 setInterval(() => { if (!document.hidden) { clocks(); void updateLog(); } }, 1500);
+setInterval(() => { if (!document.hidden && !$('auth').open) renderHandoff(true); }, 5000);
 void connect();
 import { coffeehouse, portrait } from './coffeehouse.js';
 import { byTurn, storyGraph, storyLine } from './graph.js';

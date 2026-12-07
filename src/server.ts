@@ -141,6 +141,13 @@ export async function startServer(options: { host?: string; port?: number; token
       }
       if (!req.url?.startsWith('/') || req.url.startsWith('//')) return json(res, 400, { error: 'Invalid URL.' });
       const url = new URL(req.url, origin);
+      const handoffSession = (cwd: string) => {
+        const key = url.searchParams.get('session');
+        if (!key) return;
+        const session = store.session(key);
+        if (!session || session.cwd !== cwd) throw new Error('Choose a session in this workspace.');
+        return session;
+      };
       const path = url.pathname;
       const get = req.method === 'GET';
       const post = req.method === 'POST';
@@ -185,22 +192,23 @@ export async function startServer(options: { host?: string; port?: number; token
         }
         if (get && path === '/api/projects/handoff') {
           const cwd = url.searchParams.get('cwd') ?? '';
-          return json(res, 200, handoffView(cwd, handoffs.read(cwd)));
+          return json(res, 200, handoffView(cwd, handoffs.read(cwd, handoffSession(cwd))));
         }
         if (post && path === '/api/projects/handoff') {
           const input = await jsonInput(req);
-          if (!input || Object.keys(input).some(key => !['cwd', 'content', 'team', 'importFallback'].includes(key))) {
+          if (!input || Object.keys(input).some(key => !['cwd', 'content', 'team', 'importFallback', 'revision'].includes(key))) {
             throw new Error('Provide a workspace, handoff Markdown or team lineup.');
           }
           const { cwd, ...patch } = input;
-          return json(res, 200, handoffView(cwd, handoffs.save(cwd, patch)));
+          return json(res, 200, handoffView(cwd, handoffs.save(cwd, patch, handoffSession(cwd))));
         }
         if (post && path === '/api/projects/handoff/generate') {
           const input = await jsonInput(req);
           if (!input || Object.keys(input).length !== 1 || typeof input.cwd !== 'string') throw new Error('Provide a known workspace.');
           const { cwd } = input;
-          const model = handoffModel(cwd, handoffs.read(cwd));
-          const handoff = await handoffs.generate(cwd, path => store.projectSessions(path), prompt => utilityRun(model, prompt));
+          const session = handoffSession(cwd);
+          const model = handoffModel(cwd, handoffs.read(cwd, session));
+          const handoff = await handoffs.generate(cwd, path => store.projectSessions(path), prompt => utilityRun(model, prompt), session);
           return json(res, 200, handoffView(cwd, handoff));
         }
         if (post && path === '/api/friends') {
@@ -238,7 +246,11 @@ export async function startServer(options: { host?: string; port?: number; token
           if (!input || !store.projects().includes(input.cwd) || (input.resume && store.session(input.agent + ':' + input.resume)?.cwd !== input.cwd)) {
             return json(res, 400, { error: 'Choose a known workspace and provide a prompt. Continued sessions must match the workspace and friend.' });
           }
-          if (input.attachHandoff && !handoffs.has(input.cwd)) throw new Error('Save a project handoff before attaching it.');
+          if (input.attachHandoff) {
+            const handoff = handoffs.read(input.cwd, handoffSession(input.cwd));
+            if (!handoff.exists) throw new Error('Save a project handoff before attaching it.');
+            input.handoffPath = handoff.relativePath;
+          }
           const started = dispatcher.start(input);
           void started.finished.catch(() => {});
           store.refresh(true);

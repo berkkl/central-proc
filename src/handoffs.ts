@@ -1,5 +1,6 @@
-import { mkdirSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, normalize, parse, sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path';
 import { parseTeam } from './team.ts';
 import type { Session } from './types.ts';
 import { atomicWrite, localStat } from './utils/atomic.ts';
@@ -62,6 +63,30 @@ function limitUtf8(value: string, limit: number) {
   return bytes.subarray(0, limit).toString('utf8').replace(/\uFFFD$/, '');
 }
 
+// Only interpret invocations at the start of a user turn. Skill descriptions and
+// examples in assistant messages can mention many unrelated handoffs.
+function sessionHandoff(session: Session | undefined, names: string[]) {
+  for (const turn of session?.turns.toReversed() ?? []) {
+    const prompt = turn.prompt.trimStart();
+    const xml = /^<(?:command-message|command-name)>\/?(?:load|save)-handoff<\//i.test(prompt);
+    const command = /^(?:\[\$(?:load|save)-handoff\]\([^\n]*?\)|[$/]?(?:load|save)-handoff)(?=\s|$)/i.exec(prompt);
+    if (!xml && !command) continue;
+    const args = (xml ? prompt.match(/<command-args>([\s\S]*?)<\/command-args>/i)?.[1]
+      : prompt.slice(command![0].length))?.trim() ?? '';
+    const firstLine = args.split(/\r?\n/, 1)[0].trim();
+    const requested = firstLine.match(/^(["'`])(.+?)\1(?:\s|$)/)?.[2] ?? firstLine;
+    if (names.includes(requested)) return requested;
+    // A nameless invocation can still record the actual file. Prefer that
+    // evidence to today's LATEST when reopening an older conversation.
+    const evidence = [turn.response, ...turn.tools.filter(tool => !tool.error).map(tool => tool.input)]
+      .map(text => text.replace(/\\+/g, '/'));
+    const matches = names.filter(name => evidence.some(text => text.includes('handoffs/' + name + '.md')));
+    if (matches.length === 1 && (!args || args.startsWith(matches[0] + ' '))) return matches[0];
+    if (args) throw new Error('The handoff named in this session is unavailable in this workspace.');
+    return;
+  }
+}
+
 export function handoffDigest(sessions: ProjectSession[], previous: string) {
   const notes = sessions.slice(0, 8).map(session => {
     const answer = session.turns.findLast(turn => turn.response)?.response ?? '';
@@ -106,27 +131,43 @@ export class ProjectHandoffs {
     }
   }
 
-  read(value: unknown) {
-    const { cwd, path, lineup } = this.paths(value);
+  private document(cwd: string, legacy: string, session?: Session) {
+    const dir = join(cwd, 'handoffs');
+    const present = directory(dir, true);
+    if (present && pathKey(dir) === pathKey(resolveStatePath(this.central))) throw new Error('This workspace uses the global Central Proc state directory.');
+    const names = present ? readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isFile() && entry.name.endsWith('.md') && !entry.name.endsWith('.backlog.md')
+        && !/[\\/:\x00-\x1f\x7f]/.test(entry.name) && !credentialPath(entry.name))
+      .map(entry => entry.name.slice(0, -3)).filter(name => name && name !== '.' && name !== '..') : [];
+    const name = sessionHandoff(session, names) ?? (present && projectFile(cwd, join(dir, 'LATEST'), 4096)?.content.trim());
+    return name && names.includes(name) ? join(dir, name + '.md') : legacy;
+  }
+
+  read(value: unknown, session?: Session) {
+    const { cwd, path: legacy, lineup } = this.paths(value);
+    const path = this.document(cwd, legacy, session);
     const handoff = projectFile(cwd, path);
     const stored = projectFile(cwd, lineup, 8 * 1024);
     const project = stored && parseJson(stored.content);
     if (stored && (!project || Object.keys(project).length !== 1 || !Object.hasOwn(project, 'team'))) {
       throw new Error('Project lineup must contain only a team selection.');
     }
-    return { exists: !!handoff, path, content: handoff?.content ?? '', updatedAt: handoff?.updatedAt ?? null,
+    const relativePath = relative(cwd, path).split(sep).join('/');
+    const revision = createHash('sha256').update(JSON.stringify([relativePath, handoff?.content ?? null])).digest('hex');
+    return { exists: !!handoff, path, relativePath, revision, content: handoff?.content ?? '', updatedAt: handoff?.updatedAt ?? null,
       detectedFallback: handoff ? undefined : this.fallback(cwd), savedTeam: project ? parseTeam(project.team) : undefined };
   }
 
   has(value: unknown) {
-    const { cwd, path } = this.paths(value);
-    return !!projectFile(cwd, path);
+    return this.read(value).exists;
   }
 
-  save(value: unknown, input: Record<string, unknown>) {
-    const { cwd, dir, path, lineup } = this.paths(value);
+  save(value: unknown, input: Record<string, unknown>, session?: Session) {
+    const { cwd, dir, lineup } = this.paths(value);
     const { content, team, importFallback } = input;
-    const current = this.read(cwd);
+    const current = this.read(cwd, session);
+    const { path } = current;
+    if (input.revision !== undefined && input.revision !== current.revision) throw new Error('The handoff changed on disk. Reload it before saving.');
     const nextTeam = team === undefined ? undefined : parseTeam(team);
     if (importFallback !== undefined && (importFallback !== true || content !== undefined || current.exists || !current.detectedFallback)) {
       throw new Error('There is no fallback handoff to import.');
@@ -136,23 +177,27 @@ export class ProjectHandoffs {
       throw new Error('Provide Markdown up to 128 KiB.');
     }
     if (draft === undefined && !nextTeam) throw new Error('Provide a handoff or team lineup to save.');
-    if (!directory(dir, true)) mkdirSync(dir, { mode: 0o700 });
+    if ((nextTeam || dirname(path) === dir) && !directory(dir, true)) mkdirSync(dir, { mode: 0o700 });
     const validate = (file: string, max?: number) => {
+      if (file === path) {
+        if (this.read(cwd, session).revision !== current.revision) throw new Error('The handoff changed on disk. Reload it before saving.');
+        return;
+      }
       this.paths(cwd);
       projectFile(cwd, file, max);
     };
     if (typeof draft === 'string') atomicWrite(path, draft, () => validate(path));
     if (nextTeam) atomicWrite(lineup, JSON.stringify({ team: nextTeam }, null, 2) + '\n', () => validate(lineup, 8 * 1024));
-    return this.read(cwd);
+    return this.read(cwd, session);
   }
 
-  async generate(value: unknown, sessions: (cwd: string) => ProjectSession[], run: (prompt: string) => Promise<string>) {
+  async generate(value: unknown, sessions: (cwd: string) => ProjectSession[], run: (prompt: string) => Promise<string>, session?: Session) {
     const { cwd } = this.paths(value);
     const key = pathKey(cwd);
     if (this.generating.has(key)) throw new Error('A handoff is already being generated for this workspace.');
     this.generating.add(key);
     try {
-      const before = this.read(cwd);
+      const before = this.read(cwd, session);
       const output = await run(handoffDigest(sessions(cwd), before.exists ? before.content : before.detectedFallback?.content ?? ''));
       const content = output.trim().replace(/^```(?:markdown|md)?\s*\r?\n([\s\S]*?)\r?\n```$/i, '$1');
       for (const heading of ['Current State', 'Recent Sessions', 'Key Decisions', 'Next Steps']) {
@@ -160,11 +205,11 @@ export class ProjectHandoffs {
           throw new Error('The generated handoff is missing the ' + heading + ' heading.');
         }
       }
-      const after = this.read(cwd);
-      if (before.exists !== after.exists || before.updatedAt !== after.updatedAt || before.content !== after.content) {
+      const after = this.read(cwd, session);
+      if (before.revision !== after.revision || before.updatedAt !== after.updatedAt) {
         throw new Error('The handoff was edited during generation. Generate again to include the changes.');
       }
-      return this.save(cwd, { content: content + '\n' });
+      return this.save(cwd, { content: content + '\n', revision: before.revision }, session);
     } finally {
       this.generating.delete(key);
     }

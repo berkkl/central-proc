@@ -155,5 +155,6 @@ export interface RunOptions {
   target?: RunTarget;
   team?: Team;
   attachHandoff?: boolean;
+  handoffPath?: string;
 }
 export const sessionKey = (session: Pick<Session, 'agent' | 'id'>) => session.agent + ':' + session.id;

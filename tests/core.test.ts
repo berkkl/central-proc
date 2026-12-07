@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
@@ -399,6 +399,7 @@ test('rolling windows, cache hits, efficiency hints, and idle headroom', () => {
 });
 
 function fakeCLIs(t: TestContext, dir: string) {
+  put(join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
   const previous = process.env.PATH;
   const previousNode = process.env.CPROC_TEST_NODE;
   process.env.PATH = dir + delimiter + (previous ?? '');
@@ -1213,8 +1214,51 @@ test('utility settings opt in, titles persist, and handoffs generate confined Ma
   await post('/api/run', { ...model, cwd, prompt: 'Go', attachHandoff: true }, 202);
   for (let attempt = 0; attempt < 100 && calls().length < 3; attempt++) await new Promise(resolve => setTimeout(resolve, 25));
   assert.equal(calls()[2].prompt, 'Read .central-proc/handoff.md first for current project state and next steps.\n\nGo');
+  const core = join(cwd, 'handoffs', 'release.md');
+  put(core, 'Saved by the skill');
+  put(join(cwd, 'handoffs', 'LATEST'), 'release\n');
+  await post('/api/run', { ...model, cwd, prompt: 'Review', attachHandoff: true }, 202);
+  for (let attempt = 0; attempt < 100 && calls().length < 4; attempt++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(calls()[3].prompt, 'Read handoffs/release.md first for current project state and next steps.\n\nReview');
+  await get(handoffPath + '&session=codex:unknown', 400);
   await post('/api/settings', { titleModel: null });
   assert.deepEqual((await get(handoffPath)).generationModel, team.orchestrator);
+});
+
+test('named skill handoffs follow the selected conversation and detect external saves', t => {
+  const { cwd, dirs } = fixture(t);
+  const service = new ProjectHandoffs(() => [cwd], dirs.central);
+  const folder = join(cwd, 'handoffs');
+  const latest = join(folder, 'LATEST');
+  const brief = join(folder, 'release v1.2.md');
+  put(brief, 'Release state');
+  put(join(folder, 'release.md'), 'Separate brief');
+  put(join(folder, 'release.backlog.md'), 'Deferred work');
+  put(latest, 'release\r\n');
+  const session: Session = { agent: 'codex', id: 'one', cwd, updatedAt: 0, startedAt: 0, active: false, turns: [] };
+  addTurn(session, 1, '[$load-handoff](/skills/load-handoff/SKILL.md) release v1.2');
+  addTurn(session, 2, 'Continue the work.');
+  assert.equal(service.read(cwd).content, 'Separate brief');
+  const displayed = service.read(cwd, session);
+  assert.equal(displayed.relativePath, 'handoffs/release v1.2.md');
+  put(brief, 'Updated by save-handoff');
+  assert.equal(service.read(cwd, session).content, 'Updated by save-handoff');
+  assert.throws(() => service.save(cwd, { content: 'Stale edit', revision: displayed.revision }, session), /changed on disk/);
+  service.save(cwd, { content: 'Edited in the dashboard', revision: service.read(cwd, session).revision }, session);
+  assert.equal(readFileSync(brief, 'utf8'), 'Edited in the dashboard');
+  assert.throws(() => readFileSync(join(cwd, '.central-proc', 'handoff.md')), { code: 'ENOENT' });
+  assert.equal(readFileSync(latest, 'utf8'), 'release\r\n');
+  addTurn(session, 3, '<command-message>save-handoff</command-message>\n<command-name>/save-handoff</command-name>\n<command-args>release</command-args>');
+  assert.equal(service.read(cwd, session).relativePath, 'handoffs/release.md');
+  const unnamed = addTurn(session, 4, '$load-handoff');
+  unnamed.tools.push({ id: 'read', at: 4, name: 'Read', input: JSON.stringify({ file_path: brief }) });
+  assert.equal(service.read(cwd, session).path, brief);
+  addTurn(session, 5, '$load-handoff missing');
+  assert.throws(() => service.read(cwd, session), /unavailable/);
+  put(latest, 'release.backlog');
+  assert.equal(service.read(cwd).exists, false);
+  put(latest, '../outside');
+  assert.equal(service.read(cwd).exists, false);
 });
 
 test('handoff confinement rejects traversal, unknown workspaces, links, and invalid team files', async t => {
@@ -1237,7 +1281,7 @@ test('handoff confinement rejects traversal, unknown workspaces, links, and inva
   assert.throws(() => service.save(cwd, { content: 'Forbidden' }), /directories/);
   await assert.rejects(service.generate(cwd, () => [], async () => assert.fail('Must not launch a model')), /directories/);
   assert.deepEqual(readdirSync(outside), []);
-  rmSync(dot);
+  unlinkSync(dot);
   const file = join(outside, 'handoff.md');
   put(file, 'Outside');
   mkdirSync(dot);
