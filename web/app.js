@@ -455,7 +455,7 @@ const sessionPath = key => '/api/sessions/' + key.split(':', 1)[0] + '/' + encod
 function setSession(key) {
   if (state.selected === key) return;
   state.selected = key;
-  state.handoffCwd = sessionSummary(key)?.cwd;
+  state.handoffCwd = sessionHandoffCwd(key);
   state.renameKey = '';
   const parents = new Map(state.snapshot.delegates.filter(edge => !edge.live).map(edge => [edge.child, edge.parent]));
   for (let parent = parents.get(key); parent; parent = parents.get(parent)) state.expanded.add(parent);
@@ -864,9 +864,14 @@ const handoffEndpoint = '/api/projects/handoff';
 const workspacePreferences = new Map();
 const handoffTemplate = '## Current State\n\n## Recent Sessions\n\n## Key Decisions\n\n## Next Steps\n';
 
+function sessionHandoffCwd(key) {
+  const session = sessionSummary(key);
+  return session?.handoffCwd || session?.cwd;
+}
+
 function projectUrl(cwd, endpoint = handoffEndpoint) {
   const query = new URLSearchParams({ cwd });
-  if (sessionSummary(state.selected)?.cwd === cwd) query.set('session', state.selected);
+  if (sessionHandoffCwd(state.selected) === cwd) query.set('session', state.selected);
   return endpoint + '?' + query;
 }
 
@@ -1433,7 +1438,7 @@ $('lounge-toggle').addEventListener('click', () => {
 });
 for (const view of ['graph', 'timeline', 'handoff']) $('view-' + view).addEventListener('click', () => {
   state.view = view;
-  if (view === 'handoff') state.handoffCwd = sessionSummary(state.selected)?.cwd || $('workspace').value;
+  if (view === 'handoff') state.handoffCwd = sessionHandoffCwd(state.selected) || $('workspace').value;
   $('flow').scrollTop = $('flow').scrollLeft = 0;
   renderSessionHeading();
   composerState();

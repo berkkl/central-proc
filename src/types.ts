@@ -98,6 +98,7 @@ export interface Session {
   agent: Agent;
   id: string;
   cwd: string;
+  handoffCwd?: string;
   title?: string;
   startedAt: number;
   updatedAt: number;

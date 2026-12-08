@@ -8,7 +8,7 @@ export function isModelId(value) {
 
 export function requestText(text = '') {
   for (;;) {
-    const clean = text.replace(/^Read \.central-proc\/handoff\.md first for current project state and next steps\.\r?\n\r?\n/, '')
+    const clean = text.replace(/^Read (?:\.central-proc\/handoff\.md|handoffs\/[^/\\\r\n]+\.md) first for current project state and next steps\.\r?\n\r?\n/, '')
       .replace(/^Read-only QA audit\. Inspect the work and report findings with evidence\. Do not modify files\.\r?\n\r?\n/, '')
       .replace(/^Team Lineup Contract\r?\nOrchestrator: [\s\S]*?\r?\n\r?\n/, '')
       .replace(/^Previous session context\. Opening goal: [\s\S]*?\. New request: /, '');

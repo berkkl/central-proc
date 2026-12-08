@@ -632,7 +632,10 @@ test('HTTP dispatch rejects Safe team orders, applies the previewed contract, an
   const mock = fakeCLIs(t, join(home, 'fake cli'));
   const echo = `let prompt = ''; for await (const chunk of process.stdin) prompt += chunk;
     console.log(JSON.stringify({ args: process.argv.slice(2), prompt, parentRunId: process.env.CPROC_PARENT_RUN }));`;
-  mock('agy', echo);
+  // agy takes its prompt attached to -p (agy 1.5.26 rejects a bare -p and reads no stdin prompt).
+  const agyEcho = `const args = process.argv.slice(2); const flag = args.find(arg => arg.startsWith('-p='));
+    console.log(JSON.stringify({ args, prompt: flag ? flag.slice(3) : '', parentRunId: process.env.CPROC_PARENT_RUN }));`;
+  mock('agy', agyEcho);
   mock('claude', echo);
   const store = new Store(cwd, dirs);
   const app = await startServer({ port: 0, store });
@@ -1259,6 +1262,45 @@ test('named skill handoffs follow the selected conversation and detect external 
   assert.equal(service.read(cwd).exists, false);
   put(latest, '../outside');
   assert.equal(service.read(cwd).exists, false);
+});
+
+test('Handoff opens the known project read by an orchestrated session launched from home', async t => {
+  const { home, dirs, beforeRemove } = fixture(t);
+  put(join(dirs.central, 'friends.json'), JSON.stringify({ antigravity: { enabled: false } }));
+  const project = join(home, 'Article workspace');
+  const file = join(project, 'handoffs', 'comparison.md');
+  put(file, 'Comparison brief');
+  put(join(project, 'handoffs', 'LATEST'), 'other');
+  put(join(project, 'handoffs', 'other.md'), 'Different brief');
+  const shell = (id: string, command: string) => ({ type: 'tool_use', name: 'Bash', id, input: { command } });
+  const result = (id: string, content: string) => ({ type: 'tool_result', tool_use_id: id, content });
+  const prompt = 'Read handoffs/old.md first for current project state and next steps.\n\n'
+    + 'Team Lineup Contract\nOrchestrator: claude (fixture).\n\n/load-handoff comparison\n\nCompare the plans.';
+  jsonl(join(dirs.claude, 'projects', 'home', 'launched.jsonl'), [
+    { type: 'user', sessionId: 'launched', cwd: home, message: { content: prompt } },
+    { type: 'assistant', message: { content: [shell('lookup', 'cd "' + home + '"; ls handoffs; find . -name comparison.md'),
+      shell('read', 'cd "' + project + '"; cat handoffs/comparison.md')] } },
+    { type: 'user', message: { content: [result('lookup', 'No local file'), result('read', 'Comparison brief')] } },
+  ]);
+  const store = new Store(project, dirs);
+  const app = await startServer({ store, port: 0 });
+  beforeRemove.push(app.close);
+  const address = app.server.address();
+  assert.ok(address && typeof address === 'object');
+  const url = 'http://127.0.0.1:' + address.port;
+  const headers = { ...(process.env.CPROC_TOKEN ? { Authorization: 'Bearer ' + process.env.CPROC_TOKEN } : {}), 'Content-Type': 'application/json' };
+  const snapshot = await (await fetch(url + '/api/snapshot', { headers })).json();
+  const selected = snapshot.sessions.find((s: Session) => s.id === 'launched');
+  assert.equal(selected.cwd, home);
+  assert.equal(selected.handoffCwd, project);
+  const endpoint = url + '/api/projects/handoff?' + new URLSearchParams({ cwd: selected.handoffCwd, session: selected.key });
+  const handoff = await (await fetch(endpoint, { headers })).json();
+  assert.equal(handoff.path, file);
+  assert.equal(handoff.content, 'Comparison brief');
+  const saved = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify({ cwd: project, content: 'Edited brief', revision: handoff.revision }) });
+  assert.equal(saved.status, 200);
+  assert.equal(readFileSync(file, 'utf8'), 'Edited brief');
+  assert.throws(() => readFileSync(join(dirs.central, 'handoff.md')), { code: 'ENOENT' });
 });
 
 test('handoff confinement rejects traversal, unknown workspaces, links, and invalid team files', async t => {

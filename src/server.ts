@@ -145,7 +145,7 @@ export async function startServer(options: { host?: string; port?: number; token
         const key = url.searchParams.get('session');
         if (!key) return;
         const session = store.session(key);
-        if (!session || session.cwd !== cwd) throw new Error('Choose a session in this workspace.');
+        if (!session || (session.handoffCwd ?? session.cwd) !== cwd) throw new Error('Choose a session in this handoff workspace.');
         return session;
       };
       const path = url.pathname;

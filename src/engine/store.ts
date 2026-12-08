@@ -4,6 +4,7 @@ import { adapterFor, nativeAdapters, scanCustomSessions } from '../adapters/regi
 import { findBinary, roots } from '../config.ts';
 import type { Roots } from '../config.ts';
 import { configuredFriends, friends } from '../friends.ts';
+import { recordedHandoffWorkspace } from '../handoffs.ts';
 import { ModelCatalog } from '../models.ts';
 import { pricedWindows, ratesFor, sessionPricing } from '../pricing.ts';
 import { heuristicTitle, TitleBook } from '../titles.ts';
@@ -130,6 +131,8 @@ export class Store {
       this.indexed.set(sessionKey(session), normalized);
       return normalized;
     });
+    const projects = new Set([this.cwd, ...this.sessions.map(session => session.cwd).filter(Boolean)]);
+    for (const session of this.sessions) session.handoffCwd = recordedHandoffWorkspace(session, projects);
   }
 
   projects() {
@@ -183,7 +186,7 @@ export class Store {
         const key = sessionKey(session), title = titles[key];
         const { costUsd, cacheSavedUsd, freshTokens } = this.pricing(session);
         const run = this.runs.find(run => run.agent === session.agent && run.childSessionId === session.id);
-        return { key, agent: session.agent, id: session.id, cwd: session.cwd, model: session.model,
+        return { key, agent: session.agent, id: session.id, cwd: session.cwd, handoffCwd: session.handoffCwd, model: session.model,
           title: title?.title ?? session.title, titleSource: title?.source,
           continuedFrom: session.continuedFrom, nativeSessionId: session.nativeSessionId,
           updatedAt: session.updatedAt, active: this.live(session, now), turnCount: session.turns.length,

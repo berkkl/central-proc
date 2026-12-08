@@ -84,7 +84,8 @@ function invocation(options: RunOptions, id: string, extras: string[], promptFil
       : ['--sandbox', permission === 'safe' ? 'read-only' : 'workspace-write', '-c', 'approval_policy=never'];
     return ['exec', '--json', '--skip-git-repo-check', ...mode, ...modelArgs, ...extras, ...(resume ? ['resume', resume] : []), '-'];
   }
-  if (agent === 'antigravity') return ['-p', '--output-format', 'stream-json', ...modelArgs,
+  // agy 1.5.26+ rejects a bare -p before another flag and reads no prompt from stdin, so attach it.
+  if (agent === 'antigravity') return ['-p=' + options.prompt, '--output-format', 'stream-json', ...modelArgs,
     ...(permission === 'yolo' ? ['--dangerously-skip-permissions'] : ['--mode', preset, '--sandbox']),
     ...(resume ? ['--conversation', resume] : []), ...extras];
   const session = resume ? ['--resume', resume] : ['--session-id', id];
@@ -114,7 +115,7 @@ export async function runUtility(member: TeamMember, friend: Friend, prompt: str
     const fromFile = member.agent === 'grok';
     if (fromFile) writeFileSync(promptFile, prompt, { mode: 0o600, flag: 'wx' });
     const launch = friend.cli ? customInvocation(friend.cli, options, [])
-      : { args: invocation(options, randomUUID(), [], promptFile), stdin: fromFile ? undefined : prompt };
+      : { args: invocation(options, randomUUID(), [], promptFile), stdin: fromFile || member.agent === 'antigravity' ? undefined : prompt };
     const output = await new Promise<string>((done, reject) => {
       const child = spawnCLI(binary, launch.args, cwd, true);
       let stdout = '', failure: Error | undefined;
@@ -269,7 +270,8 @@ export class Dispatcher {
     mkdirSync(logDir, { recursive: true, mode: 0o700 });
     const fromFile = options.agent === 'grok';
     const launch = friend.cli ? customInvocation(friend.cli, options, friend.extraArgs)
-      : { args: invocation(options, id, friend.extraArgs, promptFile), stdin: fromFile ? undefined : options.prompt };
+      : { args: invocation(options, id, friend.extraArgs, promptFile),
+        stdin: fromFile || options.agent === 'antigravity' ? undefined : options.prompt };
     const cleanup = () => {
       if (fromFile) try { unlinkSync(promptFile); } catch { /* The prompt file is temporary. */ }
     };

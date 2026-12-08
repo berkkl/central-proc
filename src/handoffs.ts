@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from 'node:path';
 import { parseTeam } from './team.ts';
-import type { Session } from './types.ts';
+import type { Session, Tool } from './types.ts';
 import { atomicWrite, localStat } from './utils/atomic.ts';
 import { credentialPath, parseJson, readText } from './utils/jsonl.ts';
-import { displayText } from './utils/text.ts';
+import { displayText, requestText } from './utils/text.ts';
 
 const maxHandoff = 128 * 1024;
 const windows = process.platform === 'win32';
@@ -65,9 +65,11 @@ function limitUtf8(value: string, limit: number) {
 
 // Only interpret invocations at the start of a user turn. Skill descriptions and
 // examples in assistant messages can mention many unrelated handoffs.
-function sessionHandoff(session: Session | undefined, names: string[]) {
-  for (const turn of session?.turns.toReversed() ?? []) {
-    const prompt = turn.prompt.trimStart();
+function handoffInvocation(session?: Session) {
+  if (!session) return;
+  for (let i = session.turns.length - 1; i >= 0; i--) {
+    const turn = session.turns[i];
+    const prompt = requestText(turn.prompt).trimStart();
     const xml = /^<(?:command-message|command-name)>\/?(?:load|save)-handoff<\//i.test(prompt);
     const command = /^(?:\[\$(?:load|save)-handoff\]\([^\n]*?\)|[$/]?(?:load|save)-handoff)(?=\s|$)/i.exec(prompt);
     if (!xml && !command) continue;
@@ -75,18 +77,60 @@ function sessionHandoff(session: Session | undefined, names: string[]) {
       : prompt.slice(command![0].length))?.trim() ?? '';
     const firstLine = args.split(/\r?\n/, 1)[0].trim();
     const requested = firstLine.match(/^(["'`])(.+?)\1(?:\s|$)/)?.[2] ?? firstLine;
-    if (names.includes(requested)) return requested;
-    // A nameless invocation can still record the actual file. Prefer that
-    // evidence to today's LATEST when reopening an older conversation.
-    const evidence = [turn.response, ...turn.tools.filter(tool => !tool.error).map(tool => tool.input)]
-      .map(text => text.replace(/\\+/g, '/'));
-    const matches = names.filter(name => evidence.some(text => text.includes('handoffs/' + name + '.md')));
-    if (matches.length === 1 && (!args || args.startsWith(matches[0] + ' '))) return matches[0];
-    if (args) throw new Error('The handoff named in this session is unavailable in this workspace.');
-    return;
+    return { requested, args, turn };
   }
 }
 
+function sessionHandoff(session: Session | undefined, names: string[]) {
+  const invocation = handoffInvocation(session);
+  if (!invocation) return;
+  const { requested, args, turn } = invocation;
+  if (names.includes(requested)) return requested;
+  const evidence = [turn.response, ...turn.tools.filter(tool => !tool.error).map(tool => tool.input)]
+    .map(text => text.replace(/\\+/g, '/'));
+  const matches = names.filter(name => evidence.some(text => text.includes('handoffs/' + name + '.md')));
+  if (matches.length === 1 && (!args || args.startsWith(matches[0] + ' '))) return matches[0];
+  if (args) throw new Error('The handoff named in this session is unavailable in this workspace.');
+}
+
+// Recognize literal file operations from the skill turn. Never execute a
+// recorded command or infer a project merely from a matching document name.
+const literalArgument = '("[^"\r\n]+"|\'[^\'\r\n]+\'|[^\\s;&|<>]+)';
+const readCommand = new RegExp('^(?:cd\\s+' + literalArgument + '\\s*(?:&&|;)\\s*)?cat\\s+' + literalArgument + '$');
+const unquote = (arg: string) => arg.replace(/^(["'])(.*)\1$/, '$2');
+
+function handoffToolPath(tool: Tool, cwd: string) {
+  if (tool.error || tool.output === undefined) return;
+  const input = parseJson(tool.input);
+  if (!input) return;
+  if (/^(?:Read|Write|Edit|view_file)$/i.test(tool.name)) {
+    const file = input.file_path ?? input.AbsolutePath;
+    if (typeof file === 'string' && isAbsolute(file)) return file;
+  }
+  if (!/^(?:bash|shell|shell_command|(?:functions\.)?exec_command|run_command)$/i.test(tool.name)) return;
+  const command = input.command ?? input.cmd ?? input.CommandLine;
+  if (typeof command !== 'string') return;
+  const read = readCommand.exec(command.trim());
+  if (!read) return;
+  const dir = read[1] ? unquote(read[1]) : input.workdir ?? input.cwd ?? cwd;
+  const file = unquote(read[2]);
+  if (typeof dir === 'string' && isAbsolute(dir) && !file.startsWith('-')) return resolve(dir, file);
+}
+
+export function recordedHandoffWorkspace(session: Session, known: ReadonlySet<string>) {
+  const invocation = handoffInvocation(session);
+  if (!invocation) return;
+  const projects = new Set<string>();
+  for (const tool of invocation.turn.tools) {
+    const file = handoffToolPath(tool, session.cwd);
+    if (!file || basename(dirname(file)) !== 'handoffs' || !file.endsWith('.md') || file.endsWith('.backlog.md')) continue;
+    const name = basename(file, '.md');
+    if (invocation.args && invocation.requested !== name && !invocation.args.startsWith(name + ' ')) continue;
+    const project = dirname(dirname(file));
+    if (known.has(project)) projects.add(project);
+  }
+  if (projects.size === 1) return projects.values().next().value;
+}
 export function handoffDigest(sessions: ProjectSession[], previous: string) {
   const notes = sessions.slice(0, 8).map(session => {
     const answer = session.turns.findLast(turn => turn.response)?.response ?? '';
